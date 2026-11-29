@@ -13,6 +13,7 @@ from grasp.tasks import get_task
 from grasp.tasks.construct import (
     ABLATED,
     ConstructTask,
+    format_triples,
     prepare_query,
     union_branches,
     without_property,
@@ -180,6 +181,30 @@ def test_invalid_iris():
         '<http://x/s> <http://x/p> "a b" .\n'
     )
     assert invalid_iris(triples) == ["http://x/a b"]
+
+
+def test_format_triples():
+    # 4 triples for each of 60 properties, with long literals
+    text = "x" * 200
+    triples = parse_ntriples(
+        "\n".join(
+            f'<http://o/{i}> <http://o/p{j:02}> "{text} {i}" .'
+            for i in range(4)
+            for j in range(60)
+        )
+    )
+    formatted = format_triples("q", triples)
+    lines = formatted.split("\n")
+    assert len(lines) == 52
+    assert lines[:2] == [
+        "Saved query q. On the sample it produces 240 triples for 4 subjects, by "
+        "property with subject and object of some triples:",
+        '- <http://o/p00>: 4 triples, e.g. <http://o/0> "xxxxxxxxxxxxxxxxxxxxxxxxxxx'
+        '...xxxxxxxxxxxxxxxxxxxxxxxxx 0" | <http://o/1> "xxxxxxxxxxxxxxxxxxxxxxxxxxx'
+        '...xxxxxxxxxxxxxxxxxxxxxxxxx 1" | <http://o/2> "xxxxxxxxxxxxxxxxxxxxxxxxxxx'
+        '...xxxxxxxxxxxxxxxxxxxxxxxxx 2"',
+    ]
+    assert lines[-1] == "- ... and 10 more"
 
 
 def test_value_keys():

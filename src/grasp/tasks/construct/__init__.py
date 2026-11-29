@@ -26,6 +26,7 @@ from grasp.tasks.construct.checks import (
     Report,
     Source,
     Vocabulary,
+    capped,
     check_output,
     format_finding,
     format_report,
@@ -50,6 +51,8 @@ from grasp.utils import FunctionCallException, clip, format_list
 NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 MAX_EXAMPLES = 3
+# characters of a subject or object in examples
+MAX_TERM = 60
 
 # namespaces of rdf, rdfs, owl and xsd, their terms are not looked up in
 # the other knowledge graphs
@@ -428,7 +431,9 @@ def format_triples(name: str, triples: list[Triple]) -> str:
     for subj, prop, obj in triples:
         prop_examples = examples.setdefault(prop, [])
         if len(prop_examples) < MAX_EXAMPLES:
-            prop_examples.append(f"{subj.sparql()} {obj.sparql()}")
+            prop_examples.append(
+                f"{clip(subj.sparql(), MAX_TERM)} {clip(obj.sparql(), MAX_TERM)}"
+            )
 
     lines = [
         f"<{prop}>: {count:,} triples, e.g. " + " | ".join(examples[prop])
@@ -437,7 +442,7 @@ def format_triples(name: str, triples: list[Triple]) -> str:
     return f"""\
 Saved query {name}. On the sample it produces {len(triples):,} triples for \
 {len(subjects):,} subjects, by property with subject and object of some triples:
-{format_list(lines)}"""
+{capped(lines)}"""
 
 
 class ConstructTask(GraspTask):
@@ -579,7 +584,7 @@ Classes of the knowledge graph with their number of instances in the sample:
         if draft.empty:
             notes.append(
                 f"{len(draft.empty):,} of {len(branches):,} UNION branches match "
-                f"nothing on the sample:\n{format_list(draft.empty)}"
+                f"nothing on the sample:\n{capped(draft.empty)}"
             )
 
         lines = set(output.split("\n"))
@@ -600,7 +605,7 @@ Classes of the knowledge graph with their number of instances in the sample:
             notes.append(
                 "The output is the same without these properties of the "
                 "knowledge graph, the patterns they are in match nothing or do "
-                f"not contribute:\n{format_list(unused)}"
+                f"not contribute:\n{capped(unused)}"
             )
         return notes
 
@@ -634,7 +639,7 @@ Classes of the knowledge graph with their number of instances in the sample:
             raise FunctionCallException(f"""\
 The query produces {len(invalid):,} invalid IRIs, encode the values they are \
 built from, e.g. with ENCODE_FOR_URI:
-{format_list(f"<{iri}>" for iri in invalid[:MAX_EXAMPLES])}""")
+{format_list(f"<{clip(iri, MAX_TERM)}>" for iri in invalid[:MAX_EXAMPLES])}""")
 
         try:
             notes = self.analyze(draft, text)
