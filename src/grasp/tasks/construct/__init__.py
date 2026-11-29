@@ -22,11 +22,13 @@ from grasp.sparql.utils import (
 )
 from grasp.tasks.base import GraspTask
 from grasp.tasks.construct.checks import (
+    Explanation,
     Report,
     Source,
     Vocabulary,
     check_output,
     format_report,
+    namespace,
     schema_terms,
     source_profile,
 )
@@ -93,17 +95,11 @@ class ExecuteOutputArgs(BaseModel):
     sparql: str = Field(description="The SPARQL query to execute")
 
 
-class Explanation(BaseModel):
-    property: str = Field(description="Full IRI of the property")
-    explanation: str = Field(
-        description="Why its values are not in the output, or how they are changed"
-    )
-
-
 class SubmitConstructArgs(BaseModel):
     explanations: list[Explanation] = Field(
         description="Explanations for the properties of the knowledge graph that "
-        "check_output reports as errors, empty if there are none"
+        "check_output reports as errors, one for each reason, empty if there are "
+        "none"
     )
 
 
@@ -169,8 +165,10 @@ Submit all saved queries as the final result. This is only possible if \
 check_output reports no errors. A property of the knowledge graph without \
 any value in the output, or with links that no query uses, is an error, unless \
 you explain it here, for example because its values are converted to another \
-format. A property is only redundant if all of its information is in the \
-output in another way, verify that before you explain it as such.""",
+format. One explanation can cover several properties with the same reason, \
+given by their IRIs or by their namespace. A property is only redundant if all \
+of its information is in the output in another way, verify that before you \
+explain it as such.""",
             SubmitConstructArgs,
         ),
     ]
@@ -362,10 +360,6 @@ def union_branches(manager: KgManager, sparql: str) -> list[str]:
     return branches
 
 
-def namespace(iri: str) -> str:
-    return iri[: max(iri.rfind("#"), iri.rfind("/")) + 1]
-
-
 def defines(manager: KgManager, iris: list[str], timeout: float) -> set[str]:
     # the IRIs the knowledge graph says something about
     result = manager.execute_sparql(
@@ -467,7 +461,7 @@ class ConstructTask(GraspTask):
         self.output_manager: KgManager | None = None
         # of the last accepted submission
         self.submitted = False
-        self.explanations: dict[str, str] = {}
+        self.explanations: list[Explanation] = []
         self.report: Report | None = None
 
     def system_information(self) -> str:
@@ -509,7 +503,7 @@ class ConstructTask(GraspTask):
 Classes of the knowledge graph with their number of instances in the sample:
 {classes}"""
 
-    def check(self, explanations: dict[str, str]) -> Report:
+    def check(self, explanations: list[Explanation]) -> Report:
         assert self.source is not None
         # as one graph, queries can produce the same triple
         triples = list(
@@ -660,11 +654,7 @@ built from, e.g. with ENCODE_FOR_URI:
         if not self.drafts:
             raise FunctionCallException("There are no saved queries to submit")
 
-        explanations = {
-            explanation.property.strip("<>"): explanation.explanation
-            for explanation in args.explanations
-        }
-        report = self.check(explanations)
+        report = self.check(args.explanations)
         # nothing can be fixed in the last step
         if report.errors and not self.last_step:
             errors = [
@@ -676,7 +666,7 @@ built from, e.g. with ENCODE_FOR_URI:
             )
 
         self.submitted = True
-        self.explanations = explanations
+        self.explanations = args.explanations
         self.report = report
         return f"Submitted {len(self.drafts):,} queries"
 
@@ -707,7 +697,7 @@ built from, e.g. with ENCODE_FOR_URI:
         elif fn_name == "check_output":
             if not self.drafts:
                 raise FunctionCallException("There are no saved queries yet")
-            return format_report(self.check({}))
+            return format_report(self.check([]))
 
         elif fn_name == "list_constructs":
             if not self.drafts:
@@ -757,7 +747,9 @@ built from, e.g. with ENCODE_FOR_URI:
             # the saved queries are kept if a run ends without submitting
             "submitted": self.submitted,
             "queries": queries,
-            "explanations": self.explanations,
+            "explanations": [
+                explanation.model_dump() for explanation in self.explanations
+            ],
             "report": None if self.report is None else self.report.model_dump(),
             "formatted": format_queries(queries),
         }

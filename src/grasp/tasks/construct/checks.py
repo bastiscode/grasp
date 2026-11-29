@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from typing import Literal
 from urllib.parse import unquote
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from grasp.sparql.types import Binding
 from grasp.tasks.construct.sample import RDF_TYPE
@@ -19,6 +19,8 @@ XSD = "http://www.w3.org/2001/XMLSchema#"
 
 MAX_EXAMPLES = 3
 MAX_LINES = 50
+# local names of properties in a list of them
+MAX_NAMES = 10
 # values a property needs for findings about all of its values
 MIN_VALUES = 5
 # strings of a property that repeat are reported up to this mean length
@@ -46,6 +48,16 @@ LEXICAL = {
     "gYear": re.compile(rf"-?\d{{4,}}{ZONE}"),
 }
 FRACTIONAL = {XSD + name for name in ["decimal", "double", "float"]}
+
+
+class Explanation(BaseModel):
+    properties: list[str] = Field(
+        description="Full IRIs of properties, or namespaces ending in / or # for "
+        "all properties in them whose values are not all in the output"
+    )
+    explanation: str = Field(
+        description="Why their values are not in the output, or how they are changed"
+    )
 
 
 class SourceProperty(BaseModel):
@@ -87,6 +99,10 @@ class Coverage(BaseModel):
         # fewer triples depend on the property than it has triples
         return 0 < self.dependent < self.triples
 
+    @property
+    def incomplete(self) -> bool:
+        return self.matched < self.values or self.unmatched or self.partial
+
 
 class Finding(BaseModel):
     level: Literal["error", "warning"]
@@ -123,6 +139,10 @@ class Report(BaseModel):
     @property
     def errors(self) -> list[Finding]:
         return [finding for finding in self.findings if finding.level == "error"]
+
+
+def namespace(iri: str) -> str:
+    return iri[: max(iri.rfind("#"), iri.rfind("/")) + 1]
 
 
 def schema_nodes(triples: list[Triple]) -> set[str]:
@@ -197,7 +217,6 @@ def coverage(
     source: Source,
     triples: list[Triple],
     effects: dict[str, int],
-    explanations: dict[str, str],
 ) -> list[Coverage]:
     keys = output_keys(triples)
     result = []
@@ -215,10 +234,37 @@ def coverage(
                 triples=source_prop.triples,
                 used=prop in effects,
                 dependent=effects.get(prop, 0),
-                explanation=explanations.get(prop),
             )
         )
     return result
+
+
+def explain(covered: list[Coverage], explanations: list[Explanation]) -> list[str]:
+    # sets the explanations of the properties, full IRIs before namespaces,
+    # and returns the entries that match no property
+    by_iri = {cov.iri: cov for cov in covered}
+    namespaces = []
+    unmatched = []
+    for explanation in explanations:
+        for entry in explanation.properties:
+            iri = entry.strip().strip("<>")
+            if namespace(iri) == iri:
+                namespaces.append((iri, explanation.explanation))
+            elif iri in by_iri:
+                by_iri[iri].explanation = explanation.explanation
+            else:
+                unmatched.append(iri)
+
+    for prefix, text in namespaces:
+        matches = [
+            cov for cov in covered if cov.incomplete and namespace(cov.iri) == prefix
+        ]
+        if not matches:
+            unmatched.append(prefix)
+        for cov in matches:
+            if cov.explanation is None:
+                cov.explanation = text
+    return unmatched
 
 
 def object_kind(term: Binding) -> str:
@@ -460,7 +506,7 @@ def check_output(
     source: Source,
     triples: list[Triple],
     effects: dict[str, int],
-    explanations: dict[str, str],
+    explanations: list[Explanation],
     empty: dict[str, list[str]],
     vocabulary: Vocabulary,
 ) -> Report:
@@ -471,18 +517,20 @@ def check_output(
     # empty the UNION branches without matches by query, and vocabulary says
     # which classes and properties are from other knowledge graphs
     findings = []
-    unknown = sorted(set(explanations) - set(source.properties))
-    if unknown:
+    covered = coverage(source, triples, effects)
+    unmatched = explain(covered, explanations)
+    if unmatched:
         findings.append(
             Finding(
                 level="error",
-                message="Explanations for properties that are not in the sample "
-                "of the knowledge graph, use their full IRIs",
-                examples=unknown,
+                message="Entries of explanations that match no property of the "
+                "sample of the knowledge graph, use full IRIs, or namespaces "
+                "ending in / or # with properties whose values are not all in "
+                "the output",
+                examples=unmatched,
             )
         )
 
-    covered = coverage(source, triples, effects, explanations)
     unexplained = [
         cov.iri for cov in covered if cov.unmatched and cov.explanation is None
     ]
@@ -492,7 +540,7 @@ def check_output(
                 level="error",
                 message=f"{len(unexplained):,} properties of the knowledge graph "
                 "have no value in the output and their links have no effect on "
-                "the output of any query; map them, or explain each of them when "
+                "the output of any query; map them, or explain them when "
                 "submitting",
                 examples=unexplained,
             )
@@ -564,21 +612,28 @@ def format_coverage(cov: Coverage) -> str:
             f"{cov.dependent:,} triples of the output depend on its "
             f"{cov.triples:,} triples"
         )
-    fmt = f"<{cov.iri}>: {'; '.join(parts)}"
     if cov.explanation is not None:
-        fmt += f"; explanation: {cov.explanation}"
-    return fmt
+        parts.append("explained")
+    return f"<{cov.iri}>: {'; '.join(parts)}"
+
+
+def names(iris: list[str]) -> str:
+    # the local names of the properties by namespace
+    by_namespace: dict[str, list[str]] = defaultdict(list)
+    for iri in sorted(iris)[:MAX_NAMES]:
+        prefix = namespace(iri)
+        by_namespace[prefix].append(iri[len(prefix) :] or f"<{iri}>")
+    fmt = "; ".join(
+        f"in <{prefix}>: {', '.join(local)}" for prefix, local in by_namespace.items()
+    )
+    more = len(iris) - MAX_NAMES
+    return fmt + (f" and {more:,} more" if more > 0 else "")
 
 
 def format_report(report: Report) -> str:
     # full coverage is the common case and only counted
     partial = [
-        cov
-        for cov in report.coverage
-        if cov.matched < cov.values
-        or cov.unmatched
-        or cov.partial
-        or cov.explanation is not None
+        cov for cov in report.coverage if cov.incomplete or cov.explanation is not None
     ]
     partial.sort(key=lambda cov: (cov.matched / max(cov.values, 1), cov.iri))
     full = len(report.coverage) - len(partial)
@@ -610,6 +665,18 @@ def format_report(report: Report) -> str:
             for prop in report.output_properties
         ]
     )
+    explained: dict[str, list[str]] = defaultdict(list)
+    for cov in report.coverage:
+        if cov.explanation is not None:
+            explained[cov.explanation].append(cov.iri)
+    explanations = ""
+    if explained:
+        lines = [
+            f"{len(iris):,} properties, {names(iris)}; explanation: {text}"
+            for text, iris in explained.items()
+        ]
+        explanations = f"\n\nExplanations from the submission:\n{capped(lines)}"
+
     return f"""\
 Errors, the queries cannot be submitted with them:
 {findings("error")}
@@ -620,7 +687,7 @@ Warnings:
 Properties of the sample whose values are not all in the output \
 ({full:,} other properties have all values in the output or links that \
 are used by a query):
-{capped([format_coverage(cov) for cov in partial])}
+{capped([format_coverage(cov) for cov in partial])}{explanations}
 
 Instances per class in the sample:
 {counts(report.source_classes)}

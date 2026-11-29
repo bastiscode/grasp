@@ -18,6 +18,7 @@ from grasp.tasks.construct import (
     without_property,
 )
 from grasp.tasks.construct.checks import (
+    Explanation,
     Vocabulary,
     check_output,
     format_report,
@@ -202,7 +203,7 @@ def test_source_profile():
 def test_check_output():
     source = source_profile(parse_ntriples(SAMPLE))
     triples = parse_ntriples(OUTPUT)
-    report = check_output(source, triples, {}, {}, {}, Vocabulary())
+    report = check_output(source, triples, {}, [], {}, Vocabulary())
     coverage = {cov.iri: cov for cov in report.coverage}
     # the number in another format, one name as label and one in an IRI
     assert coverage["http://s/population"].matched == 1
@@ -220,7 +221,9 @@ def test_check_output():
         "(targets outside of the sample can be a reason)",
     ]
 
-    explanations = {"http://s/founded": "Converted to xsd:date."}
+    explanations = [
+        Explanation(properties=["<http://s/founded>"], explanation="Converted.")
+    ]
     empty = {"cities": ["{ ?row a <http://s/Town> }"]}
     report = check_output(
         source,
@@ -232,7 +235,12 @@ def test_check_output():
     )
     assert not report.errors
     formatted = format_report(report)
-    assert "explanation: Converted to xsd:date." in formatted
+    assert (
+        "- <http://s/founded>: 0 of 1 values in the output, missing e.g. "
+        '"1120-01-01 00:00:00"; explained\n\n'
+        "Explanations from the submission:\n"
+        "- 1 properties, in <http://s/>: founded; explanation: Converted."
+    ) in formatted
     assert "1 links, used" not in formatted
     assert (
         "- 1 UNION branches of query cities match nothing on the sample: "
@@ -244,7 +252,7 @@ def test_check_output():
         source,
         triples,
         {},
-        {"http://s/nope": "Unknown."},
+        [Explanation(properties=["http://s/nope"], explanation="Unknown.")],
         {},
         Vocabulary(),
     )
@@ -274,13 +282,57 @@ def test_check_output():
     ) in formatted
 
 
+def test_explanations():
+    source = source_profile(parse_ntriples(SAMPLE))
+    triples = parse_ntriples(OUTPUT)
+
+    def check(*explanations: tuple[list[str], str]):
+        return check_output(
+            source,
+            triples,
+            {},
+            [
+                Explanation(properties=iris, explanation=text)
+                for iris, text in explanations
+            ],
+            {},
+            Vocabulary(),
+        )
+
+    # a namespace covers the properties in it without all values in the output,
+    # a full IRI comes first
+    report = check(
+        (["<http://s/>"], "Not needed."),
+        (["http://s/founded"], "Converted."),
+    )
+    assert not report.errors
+    explained = {cov.iri: cov.explanation for cov in report.coverage}
+    assert explained == {
+        "http://s/country": "Not needed.",
+        "http://s/founded": "Converted.",
+        "http://s/name": None,
+        "http://s/population": None,
+    }
+    assert (
+        "Explanations from the submission:\n"
+        "- 1 properties, in <http://s/>: country; explanation: Not needed.\n"
+        "- 1 properties, in <http://s/>: founded; explanation: Converted."
+    ) in format_report(report)
+
+    # entries that match nothing
+    report = check((["http://s/nope", "http://x/", "http://o/"], "Typo."))
+    [unmatched, unexplained] = report.errors
+    assert unmatched.examples == ["http://s/nope", "http://x/", "http://o/"]
+    assert unexplained.examples == ["http://s/country", "http://s/founded"]
+
+
 def test_output_findings():
     triples = parse_ntriples(
         "<http://o/a> <http://o/p> _:b .\n"
         '<http://o/a> <http://o/p> "1" .\n'
         '<http://o/p> <http://www.w3.org/2000/01/rdf-schema#label> "p" .\n'
     )
-    report = check_output(source_profile([]), triples, {}, {}, {}, Vocabulary())
+    report = check_output(source_profile([]), triples, {}, [], {}, Vocabulary())
     assert [finding.message for finding in report.findings] == [
         "1 entities without rdf:type",
         "1 entities without rdfs:label",
@@ -306,7 +358,7 @@ def test_value_findings():
         source_profile([]),
         parse_ntriples("\n".join(lines)),
         {},
-        {},
+        [],
         {},
         Vocabulary(),
     )
@@ -509,7 +561,7 @@ def test_construct_task(scratch, monkeypatch):
     assert not output_of(task)["submitted"]
 
     explanations = [
-        {"property": "<http://s/founded>", "explanation": "Converted to xsd:date."}
+        {"properties": ["<http://s/founded>"], "explanation": "Converted to xsd:date."}
     ]
     assert call(task, "submit_construct", explanations=explanations) == (
         "Submitted 1 queries"
@@ -518,7 +570,7 @@ def test_construct_task(scratch, monkeypatch):
     output = output_of(task)
     assert output["submitted"]
     assert output["queries"] == [{"name": "cities", "sparql": CITIES, "triples": 4}]
-    assert output["explanations"] == {"http://s/founded": "Converted to xsd:date."}
+    assert output["explanations"] == explanations
 
     # a change needs a new submission
     scratch.output = OUTPUT
@@ -558,7 +610,7 @@ def test_feedback_task(scratch, monkeypatch, max_steps: int):
     task = get_task("construct", [manager()], cfg)
     task.setup("Remodel.")
     call(task, "test_construct", name="cities", sparql=CITIES)
-    explanations = [{"property": "http://s/founded", "explanation": "Converted."}]
+    explanations = [{"properties": ["http://s/founded"], "explanation": "Converted."}]
     call(task, "submit_construct", explanations=explanations)
     assert task.feedback_task == ConstructFeedbackTask.name
 
@@ -607,7 +659,7 @@ class ScriptedModel(Model):
 def test_generate_with_feedback(scratch, monkeypatch):
     monkeypatch.setenv("GRASP_SCRATCH_ACCESS_TOKEN", "token")
     cfg = config(feedback=True, feedback_max_steps=5)
-    explanations = [{"property": "http://s/founded", "explanation": "Converted."}]
+    explanations = [{"properties": ["http://s/founded"], "explanation": "Converted."}]
     model = ScriptedModel(
         cfg,
         [

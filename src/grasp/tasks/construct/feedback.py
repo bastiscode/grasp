@@ -38,9 +38,10 @@ output only covers the sample."""
 
 Review the following aspects:
 - Coverage: All information of the knowledge graph is carried over. Verify the \
-explanations given for properties without values in the output: a property is \
-only redundant if all of its information is in the output in another way, \
-compare its values in the knowledge graph with what it is said to duplicate. \
+explanations given for properties without values in the output, each has to \
+hold for all properties it covers: a property is only redundant if all of its \
+information is in the output in another way, compare its values in the \
+knowledge graph with what it is said to duplicate. \
 Look into properties with missing values, which can point to values dropped by \
 a filter or a failed conversion, into properties with more triples than \
 triples of the output that depend on them, which can point to dropped \
