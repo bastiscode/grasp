@@ -19,8 +19,8 @@ def system_information(kg: str, others: list[str], agentic: bool) -> str:
     info = f"""\
 You are an independent reviewer of SPARQL CONSTRUCT queries that remodel the \
 knowledge graph "{kg}" as a well-formed and semantically meaningful knowledge \
-graph. The knowledge graph is typically a direct mapping of structured data to \
-RDF. The new knowledge graph should have all of its information, but not the \
+graph. The knowledge graph may have been converted from other data with \
+little modeling. The new knowledge graph should have all of its information, but not the \
 form it has there: datatypes, names, keys and references given as strings \
 often stem from the format of the original data and not from what the data \
 means, so that the knowledge graph has something in a certain way does not \

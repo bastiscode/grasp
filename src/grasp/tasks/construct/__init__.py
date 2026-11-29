@@ -186,9 +186,8 @@ def system_information(kg: str, others: list[str]) -> str:
 You are an RDF modeling assistant. Your task is to remodel the knowledge graph \
 "{kg}" as a well-formed and semantically meaningful knowledge graph, by writing \
 one or more SPARQL CONSTRUCT queries that produce the new graph from it. The \
-knowledge graph is typically a direct mapping of structured data to RDF, e.g. \
-with one class per table, one entity per row and one property per column. \
-Where it already models something well, keep or refine that. Together, the \
+knowledge graph may have been converted from other data with little modeling, \
+or already be modeled in parts. Where it already models something well, keep or refine that. Together, the \
 queries should carry over all of its information. The form it has there is \
 not to be kept: datatypes, names, keys and references given as strings often \
 stem from the format of the original data and not from what the data means.
