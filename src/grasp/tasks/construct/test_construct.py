@@ -21,11 +21,13 @@ from grasp.tasks.construct.checks import (
     Explanation,
     Vocabulary,
     check_output,
+    format_finding,
     format_report,
     source_profile,
     value_keys,
 )
 from grasp.tasks.construct.feedback import ConstructFeedbackTask
+from grasp.tasks.construct.sample import RDF_TYPE
 from grasp.tasks.construct.scratch import (
     SAMPLE_GRAPH,
     draft_graph,
@@ -211,7 +213,7 @@ def test_check_output():
     assert coverage["http://s/founded"].missing == ["1120-01-01 00:00:00"]
     # no value of the date and no use of the link
     [error] = report.errors
-    assert error.examples == ["http://s/country", "http://s/founded"]
+    assert error.groups == {"http://s/City": ["http://s/country", "http://s/founded"]}
     assert report.output_classes == {"http://o/City": 1}
 
     warnings = [f.message for f in report.findings if f.level == "warning"]
@@ -273,8 +275,8 @@ def test_check_output():
         "- 1 properties of the knowledge graph have more triples in the "
         "sample than triples in the output of a query that depend on them, "
         "check that nothing is dropped (several of their triples leading to "
-        "the same triple of the output is a harmless reason): "
-        "<http://s/country> (3 for 5 triples)"
+        "the same triple of the output is a harmless reason). By the class of "
+        "their subjects:\n  - <http://s/City>: 1 properties, in <http://s/>: country"
     ) in formatted
     assert (
         "- <http://s/country>: 1 links, used; 3 triples of the output depend "
@@ -323,7 +325,48 @@ def test_explanations():
     report = check((["http://s/nope", "http://x/", "http://o/"], "Typo."))
     [unmatched, unexplained] = report.errors
     assert unmatched.examples == ["http://s/nope", "http://x/", "http://o/"]
-    assert unexplained.examples == ["http://s/country", "http://s/founded"]
+    assert unexplained.groups == {
+        "http://s/City": ["http://s/country", "http://s/founded"]
+    }
+
+
+def test_grouped_report():
+    # class i has the properties 0 to i in its own namespace, one more
+    # property has a subject without a class
+    lines = ['<http://s/x> <http://s/other> "x" .']
+    for i in range(15):
+        lines.append(f"<http://s/{i}> <{RDF_TYPE}> <http://s/C{i}> .")
+        lines += [f'<http://s/{i}> <http://s/c{i}/p{j}> "{j}" .' for j in range(i + 1)]
+    source = source_profile(parse_ntriples("\n".join(lines)))
+    assert source.properties["http://s/c3/p0"].classes == {"http://s/C3": 1}
+    report = check_output(source, [], {}, [], {}, Vocabulary())
+    [error] = report.errors
+    assert len(error.groups) == 16
+    assert error.groups[""] == ["http://s/other"]
+    assert format_finding(error).split("\n")[1:] == [
+        "  - <http://s/C14>: 15 properties, in <http://s/c14/>: p0, p1, p10, "
+        "p11, p12, p13, p14, p2, p3, p4 and 5 more",
+        *[
+            f"  - <http://s/C{i}>: {i + 1:,} properties, in <http://s/c{i}/>: "
+            + ", ".join(sorted(f"p{j}" for j in range(i + 1))[:10])
+            + (f" and {i - 9} more" if i > 9 else "")
+            for i in range(13, 4, -1)
+        ],
+        "  - ... and 6 more classes with 16 properties",
+    ]
+
+    # at most 5 properties of the 10 largest classes
+    formatted = format_report(report)
+    assert (
+        "- <http://s/C14>: 15 properties\n"
+        '  - <http://s/c14/p0>: 0 of 1 values in the output, missing e.g. "0"\n'
+    ) in formatted
+    assert (
+        '  - <http://s/c14/p12>: 0 of 1 values in the output, missing e.g. "12"\n'
+        "  - ... and 10 more\n- <http://s/C13>: 14 properties"
+    ) in formatted
+    assert "- ... and 6 more classes with 16 properties" in formatted
+    assert "without a class" not in formatted
 
 
 def test_output_findings():
@@ -512,7 +555,9 @@ def test_query_without_effect(scratch, monkeypatch):
     report = call(task, "check_output")
     assert "2 UNION branches of query cities match nothing" in report
     assert "<http://s/country>: 1 links, without effect on the output" in report
-    with pytest.raises(FunctionCallException, match="http://s/country"):
+    with pytest.raises(
+        FunctionCallException, match="2 properties, in <http://s/>: country, founded"
+    ):
         call(task, "submit_construct", explanations=[])
 
 
@@ -554,9 +599,12 @@ def test_construct_task(scratch, monkeypatch):
     assert len(task.drafts["cities"].triples) == 4
 
     # the link is used by the query, the date is not in the output
-    with pytest.raises(FunctionCallException, match="http://s/founded") as error:
+    with pytest.raises(
+        FunctionCallException,
+        match=r"<http://s/City>: 1 properties, in <http://s/>: founded$",
+    ) as error:
         call(task, "submit_construct", explanations=[])
-    assert "http://s/country" not in str(error.value)
+    assert "country" not in str(error.value)
     assert not task.done("submit_construct")
     assert not output_of(task)["submitted"]
 

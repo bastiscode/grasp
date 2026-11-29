@@ -19,8 +19,10 @@ XSD = "http://www.w3.org/2001/XMLSchema#"
 
 MAX_EXAMPLES = 3
 MAX_LINES = 50
-# local names of properties in a list of them
-MAX_NAMES = 10
+# items of a list in one line, like the names of properties
+MAX_ITEMS = 10
+# groups of properties by the class of their subjects
+MAX_GROUPS = 10
 # values a property needs for findings about all of its values
 MIN_VALUES = 5
 # strings of a property that repeat are reported up to this mean length
@@ -67,6 +69,8 @@ class SourceProperty(BaseModel):
     triples: int = 0
     values: set[str] = set()
     links: int = 0
+    # number of triples by the class of the subject, "" without a class
+    classes: dict[str, int] = {}
 
 
 class Source(BaseModel):
@@ -87,6 +91,8 @@ class Coverage(BaseModel):
     used: bool = False
     dependent: int = 0
     explanation: str | None = None
+    # the most common class of its subjects, "" without a class
+    subjects: str = ""
 
     @property
     def unmatched(self) -> bool:
@@ -108,6 +114,8 @@ class Finding(BaseModel):
     level: Literal["error", "warning"]
     message: str
     examples: list[str] = []
+    # properties by the class of their subjects
+    groups: dict[str, list[str]] = {}
 
 
 class OutputProperty(BaseModel):
@@ -168,17 +176,21 @@ def source_profile(triples: list[Triple]) -> Source:
     # values and links of the instances, without the triples about classes
     # and properties themselves
     schema = schema_nodes(triples)
-    classes: Counter[str] = Counter()
+    types: dict[str, list[str]] = defaultdict(list)
+    for subj, prop, obj in triples:
+        if prop == RDF_TYPE and subj.value not in schema:
+            types[subj.value].append(obj.value)
+    classes = Counter(cls for subj_types in types.values() for cls in subj_types)
+
     properties: dict[str, SourceProperty] = {}
     for subj, prop, obj in triples:
-        if subj.value in schema:
-            continue
-        elif prop == RDF_TYPE:
-            classes[obj.value] += 1
+        if subj.value in schema or prop == RDF_TYPE:
             continue
 
         source = properties.setdefault(prop, SourceProperty(iri=prop))
         source.triples += 1
+        for cls in types.get(subj.value) or [""]:
+            source.classes[cls] = source.classes.get(cls, 0) + 1
         if obj.typ == "literal":
             source.values.add(obj.value)
         else:
@@ -234,6 +246,11 @@ def coverage(
                 triples=source_prop.triples,
                 used=prop in effects,
                 dependent=effects.get(prop, 0),
+                subjects=min(
+                    source_prop.classes,
+                    key=lambda cls: (-source_prop.classes[cls], cls),
+                    default="",
+                ),
             )
         )
     return result
@@ -502,6 +519,13 @@ def output_findings(triples: list[Triple], vocabulary: Vocabulary) -> list[Findi
     return findings + value_findings(triples)
 
 
+def by_class(covered: list[Coverage]) -> dict[str, list[str]]:
+    groups: dict[str, list[str]] = defaultdict(list)
+    for cov in covered:
+        groups[cov.subjects].append(cov.iri)
+    return dict(groups)
+
+
 def check_output(
     source: Source,
     triples: list[Triple],
@@ -531,9 +555,7 @@ def check_output(
             )
         )
 
-    unexplained = [
-        cov.iri for cov in covered if cov.unmatched and cov.explanation is None
-    ]
+    unexplained = [cov for cov in covered if cov.unmatched and cov.explanation is None]
     if unexplained:
         findings.append(
             Finding(
@@ -542,7 +564,7 @@ def check_output(
                 "have no value in the output and their links have no effect on "
                 "the output of any query; map them, or explain them when "
                 "submitting",
-                examples=unexplained,
+                groups=by_class(unexplained),
             )
         )
 
@@ -556,10 +578,7 @@ def check_output(
                 "query that depend on them, check that nothing is dropped "
                 "(several of their triples leading to the same triple of the "
                 "output is a harmless reason)",
-                examples=[
-                    f"<{cov.iri}> ({cov.dependent:,} for {cov.triples:,} triples)"
-                    for cov in partial
-                ],
+                groups=by_class(partial),
             )
         )
 
@@ -620,14 +639,51 @@ def format_coverage(cov: Coverage) -> str:
 def names(iris: list[str]) -> str:
     # the local names of the properties by namespace
     by_namespace: dict[str, list[str]] = defaultdict(list)
-    for iri in sorted(iris)[:MAX_NAMES]:
+    for iri in sorted(iris)[:MAX_ITEMS]:
         prefix = namespace(iri)
         by_namespace[prefix].append(iri[len(prefix) :] or f"<{iri}>")
     fmt = "; ".join(
         f"in <{prefix}>: {', '.join(local)}" for prefix, local in by_namespace.items()
     )
-    more = len(iris) - MAX_NAMES
-    return fmt + (f" and {more:,} more" if more > 0 else "")
+    return fmt + more(iris, MAX_ITEMS)
+
+
+def more(items: list, shown: int) -> str:
+    rest = len(items) - shown
+    return f" and {rest:,} more" if rest > 0 else ""
+
+
+def class_name(cls: str) -> str:
+    return f"<{cls}>" if cls else "without a class"
+
+
+def largest(
+    groups: dict[str, list[str]],
+) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    # the largest groups first, and a line for the others
+    ordered = sorted(groups.items(), key=lambda group: (-len(group[1]), group[0]))
+    rest = ordered[MAX_GROUPS:]
+    if not rest:
+        return ordered, []
+    properties = sum(len(iris) for _, iris in rest)
+    return ordered[:MAX_GROUPS], [
+        f"... and {len(rest):,} more classes with {properties:,} properties"
+    ]
+
+
+def format_finding(finding: Finding) -> str:
+    fmt = finding.message
+    if finding.examples:
+        fmt += ": " + ", ".join(finding.examples[:MAX_ITEMS])
+        fmt += more(finding.examples, MAX_ITEMS)
+    if finding.groups:
+        shown, rest = largest(finding.groups)
+        lines = [
+            f"{class_name(cls)}: {len(iris):,} properties, {names(iris)}"
+            for cls, iris in shown
+        ]
+        fmt += ". By the class of their subjects:\n" + format_list(lines + rest, 2)
+    return fmt
 
 
 def format_report(report: Report) -> str:
@@ -638,11 +694,23 @@ def format_report(report: Report) -> str:
     partial.sort(key=lambda cov: (cov.matched / max(cov.values, 1), cov.iri))
     full = len(report.coverage) - len(partial)
 
+    # by the class of their subjects, with fewer properties each for more classes
+    by_iri = {cov.iri: cov for cov in partial}
+    shown, rest = largest(by_class(partial))
+    per_class = max(MAX_EXAMPLES, MAX_LINES // max(len(shown), 1))
+    groups = []
+    for cls, iris in shown:
+        lines = [format_coverage(by_iri[iri]) for iri in iris[:per_class]]
+        if len(iris) > per_class:
+            lines.append(f"...{more(iris, per_class)}")
+        groups.append(
+            f"{class_name(cls)}: {len(iris):,} properties\n{format_list(lines, 2)}"
+        )
+
     def findings(level: str) -> str:
         return capped(
             [
-                finding.message
-                + (f": {', '.join(finding.examples)}" if finding.examples else "")
+                format_finding(finding)
                 for finding in report.findings
                 if finding.level == level
             ]
@@ -684,10 +752,10 @@ Errors, the queries cannot be submitted with them:
 Warnings:
 {findings("warning")}
 
-Properties of the sample whose values are not all in the output \
-({full:,} other properties have all values in the output or links that \
-are used by a query):
-{capped([format_coverage(cov) for cov in partial])}{explanations}
+Properties of the sample whose values are not all in the output, by the class \
+of their subjects ({full:,} other properties have all values in the output or \
+links that are used by a query):
+{capped(groups + rest)}{explanations}
 
 Instances per class in the sample:
 {counts(report.source_classes)}

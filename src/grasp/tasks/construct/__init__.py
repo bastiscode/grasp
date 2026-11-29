@@ -27,6 +27,7 @@ from grasp.tasks.construct.checks import (
     Source,
     Vocabulary,
     check_output,
+    format_finding,
     format_report,
     namespace,
     schema_terms,
@@ -657,10 +658,7 @@ built from, e.g. with ENCODE_FOR_URI:
         report = self.check(args.explanations)
         # nothing can be fixed in the last step
         if report.errors and not self.last_step:
-            errors = [
-                f"{error.message}: {', '.join(error.examples)}"
-                for error in report.errors
-            ]
+            errors = [format_finding(error) for error in report.errors]
             raise FunctionCallException(
                 f"Not submitted because of errors:\n{format_list(errors)}"
             )
