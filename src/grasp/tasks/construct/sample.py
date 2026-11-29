@@ -9,7 +9,7 @@ from grasp.tasks.construct.scratch import (
     SAMPLE_GRAPH,
     Scratch,
     construct,
-    parse_ntriples,
+    read_triples,
 )
 
 RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
@@ -145,10 +145,10 @@ ORDER BY SHA1(CONCAT(STR(?s), "{self.config.seed}")) LIMIT {limit} }}"""
     def copy(self, sparql: str) -> tuple[int, set[str]]:
         # adds the result to the sample, returns its size and the IRIs its
         # triples link to
-        text = construct(self.manager, sparql, self.config.timeout).text
-        triples = parse_ntriples(text)
+        response = construct(self.manager, sparql, self.config.timeout)
+        triples = read_triples(response)
         if triples:
-            self.scratch.load(SAMPLE_GRAPH, text, replace=False)
+            self.scratch.load(SAMPLE_GRAPH, triples, replace=False)
 
         links = {
             obj.value

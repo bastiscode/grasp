@@ -6,6 +6,7 @@ import requests
 
 from grasp.manager import KgManager
 from grasp.sparql.types import AskResult, Binding
+from grasp.sparql.utils import NT_TRIPLE, escape_literal, parse_ntriples_term
 
 # graphs on the scratch server, the sample of the knowledge graph and one
 # graph with the output of each query
@@ -16,10 +17,6 @@ ACCESS_TOKEN_ENV = "GRASP_SCRATCH_ACCESS_TOKEN"
 
 Triple = tuple[Binding, str, Binding]
 
-TERM = r'<[^>]*>|_:\S+|"(?:[^"\\]|\\.)*"(?:\^\^<[^>]*>|@[A-Za-z0-9-]+)?'
-TRIPLE = re.compile(rf"\s*({TERM})\s+<([^>]*)>\s+({TERM})\s*\.\s*$")
-ESCAPE = re.compile(r"\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)")
-ESCAPES = {"t": "\t", "b": "\b", "n": "\n", "r": "\r", "f": "\f"}
 # characters not allowed in IRIs
 INVALID_IRI = re.compile(r'[\x00-\x20<>"{}|^`\\]')
 
@@ -28,47 +25,56 @@ def draft_graph(name: str) -> str:
     return f"{GRAPHS}draft/{name}"
 
 
-def unescape(value: str) -> str:
-    def replace(match: re.Match) -> str:
-        escape: str = match.group(1)
-        if len(escape) > 1:
-            return chr(int(escape[1:], 16))
-        return ESCAPES.get(escape, escape)
+def read_triples(
+    response: requests.Response,
+    max_triples: int | None = None,
+) -> list[Triple]:
+    # the distinct triples of an N-Triples result, read as a stream up to
+    # the limit, which duplicates count towards
+    triples: dict[Triple, None] = {}
+    num_lines = 0
+    try:
+        # line breaks within N-Triples terms are escaped
+        for line in response.iter_lines(delimiter=b"\n"):
+            line = line.decode().strip()
+            if not line:
+                continue
 
-    return ESCAPE.sub(replace, value)
+            num_lines += 1
+            if max_triples is not None and num_lines > max_triples:
+                raise ValueError(
+                    f"It produces more than {max_triples:,} triples, which "
+                    "usually means a cross product"
+                )
+
+            match = NT_TRIPLE.match(line)
+            if match is None:
+                raise ValueError(f"Invalid N-Triples line: {line}")
+
+            subj, prop, obj = (
+                Binding.from_dict(parse_ntriples_term(term)) for term in match.groups()
+            )
+            if prop.typ != "uri":
+                raise ValueError(f"Predicate is not an IRI: {line}")
+            triples[(subj, prop.value, obj)] = None
+
+    finally:
+        response.close()
+
+    return list(triples)
 
 
-def parse_term(term: str) -> Binding:
-    if term.startswith("<"):
-        return Binding("uri", unescape(term[1:-1]))
-    elif term.startswith("_:"):
-        return Binding("bnode", term[2:])
-
-    end = term.rindex('"')
-    value = unescape(term[1:end])
-    suffix = term[end + 1 :]
-    if suffix.startswith("^^"):
-        return Binding("literal", value, datatype=suffix[3:-1])
-    elif suffix:
-        return Binding("literal", value, lang=suffix[1:])
-    return Binding("literal", value)
+def format_term(term: Binding) -> str:
+    if term.typ == "literal":
+        term = Binding("literal", escape_literal(term.value), term.datatype, term.lang)
+    return term.sparql()
 
 
-def parse_ntriples(text: str) -> list[Triple]:
-    triples = []
-    # not splitlines, literals can contain other line separators
-    for line in text.split("\n"):
-        if not line.strip():
-            continue
-
-        match = TRIPLE.match(line)
-        if match is None:
-            raise ValueError(f"Invalid N-Triples line: {line}")
-
-        subj, prop, obj = match.groups()
-        triples.append((parse_term(subj), unescape(prop), parse_term(obj)))
-
-    return triples
+def format_ntriples(triples: list[Triple]) -> str:
+    return "".join(
+        f"{format_term(subj)} <{prop}> {format_term(obj)} .\n"
+        for subj, prop, obj in triples
+    )
 
 
 def invalid_iris(triples: list[Triple]) -> list[str]:
@@ -149,8 +155,16 @@ class Scratch:
             params={"default-graph-uri": graphs},
         )
 
-    def construct(self, sparql: str, graphs: list[str]) -> str:
-        return construct(self.manager("scratch", graphs), sparql, self.timeout).text
+    def construct(
+        self,
+        sparql: str,
+        graphs: list[str],
+        max_triples: int | None = None,
+    ) -> list[Triple]:
+        # streamed, a larger result is not read
+        manager = self.manager("scratch", graphs)
+        response = construct(manager, sparql, self.timeout, stream=True)
+        return read_triples(response, max_triples)
 
     def ask(self, sparql: str, graphs: list[str]) -> bool:
         result = self.manager("scratch", graphs).execute_sparql(
@@ -161,14 +175,14 @@ class Scratch:
         assert isinstance(result, AskResult)
         return result.boolean
 
-    def load(self, graph: str, ntriples: str, replace: bool = True) -> None:
+    def load(self, graph: str, triples: list[Triple], replace: bool = True) -> None:
         # with the graph store protocol, blank nodes in the template of an
         # INSERT are shared between all solutions in QLever
         response = requests.request(
             "PUT" if replace else "POST",
             self.endpoint,
             params={"graph": graph, "access-token": self.token},
-            data=ntriples.encode(),
+            data=format_ntriples(triples).encode(),
             headers={"Content-Type": "application/n-triples"},
             timeout=self.timeout,
         )

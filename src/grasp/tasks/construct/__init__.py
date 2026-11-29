@@ -44,7 +44,6 @@ from grasp.tasks.construct.scratch import (
     construct,
     draft_graph,
     invalid_iris,
-    parse_ntriples,
 )
 from grasp.utils import FunctionCallException, clip, format_list
 
@@ -53,6 +52,10 @@ NAME = re.compile(r"[A-Za-z0-9_-]+")
 MAX_EXAMPLES = 3
 # characters of a subject or object in examples
 MAX_TERM = 60
+
+# outputs on the sample with more triples are not read, they are usually
+# cross products and too large to store on the scratch server
+MAX_TRIPLES = 2_000_000
 
 # namespaces of rdf, rdfs, owl and xsd, their terms are not looked up in
 # the other knowledge graphs
@@ -499,7 +502,7 @@ class ConstructTask(GraspTask):
             "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
             [SAMPLE_GRAPH],
         )
-        self.source = source_profile(parse_ntriples(sample))
+        self.source = source_profile(sample)
         classes = format_list(
             f"<{cls}>: {count:,}" for cls, count in sorted(self.source.classes.items())
         )
@@ -572,7 +575,7 @@ Classes of the knowledge graph with their number of instances in the sample:
                     break
         return vocabulary
 
-    def analyze(self, draft: Draft, output: str) -> list[str]:
+    def analyze(self, draft: Draft) -> list[str]:
         # finds parts of the query without effect on the sample, which a
         # query that only mentions a property does not show
         assert self.source is not None
@@ -587,7 +590,7 @@ Classes of the knowledge graph with their number of instances in the sample:
                 f"nothing on the sample:\n{capped(draft.empty)}"
             )
 
-        lines = set(output.split("\n"))
+        output = set(draft.triples)
         unused = []
         for prop in sorted(draft.iris):
             if prop not in self.source.properties:
@@ -595,10 +598,11 @@ Classes of the knowledge graph with their number of instances in the sample:
             ablated = self.scratch.construct(
                 without_property(self.manager, draft.sparql, prop),
                 [SAMPLE_GRAPH],
+                MAX_TRIPLES,
             )
-            without = set(ablated.split("\n"))
-            if without != lines:
-                draft.effects[prop] = len(lines - without)
+            without = set(ablated)
+            if without != output:
+                draft.effects[prop] = len(output - without)
             else:
                 unused.append(f"<{prop}>")
         if unused:
@@ -626,8 +630,11 @@ Classes of the knowledge graph with their number of instances in the sample:
 
         draft = prepare_query(self.manager, args.sparql)
         try:
-            text = self.scratch.construct(draft.sparql, [SAMPLE_GRAPH])
-            draft.triples = parse_ntriples(text)
+            draft.triples = self.scratch.construct(
+                draft.sparql,
+                [SAMPLE_GRAPH],
+                MAX_TRIPLES,
+            )
         except Exception as e:
             raise FunctionCallException(f"The query failed on the sample:\n{e}") from e
 
@@ -642,13 +649,13 @@ built from, e.g. with ENCODE_FOR_URI:
 {format_list(f"<{clip(iri, MAX_TERM)}>" for iri in invalid[:MAX_EXAMPLES])}""")
 
         try:
-            notes = self.analyze(draft, text)
+            notes = self.analyze(draft)
         except Exception as e:
             raise FunctionCallException(
                 f"Failed to analyze the query on the sample:\n{e}"
             ) from e
 
-        self.scratch.load(draft_graph(args.name), text)
+        self.scratch.load(draft_graph(args.name), draft.triples)
         self.drafts[args.name] = draft
         self.output_manager = None
         self.submitted = False

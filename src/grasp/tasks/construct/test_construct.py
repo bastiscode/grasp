@@ -31,9 +31,11 @@ from grasp.tasks.construct.feedback import ConstructFeedbackTask
 from grasp.tasks.construct.sample import RDF_TYPE
 from grasp.tasks.construct.scratch import (
     SAMPLE_GRAPH,
+    Triple,
     draft_graph,
+    format_ntriples,
     invalid_iris,
-    parse_ntriples,
+    read_triples,
 )
 from grasp.utils import FunctionCallException
 
@@ -61,9 +63,25 @@ CONSTRUCT { ?city a o:City ; o:country ?country }
 WHERE { ?row a <http://s/City> ; <http://s/country> ?other }"""
 
 
+class FakeResponse:
+    # a streamed N-Triples result
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def iter_lines(self, delimiter: bytes):
+        return iter(self.text.encode().split(delimiter))
+
+    def close(self) -> None:
+        pass
+
+
+def parse_ntriples(text: str, max_triples: int | None = None) -> list[Triple]:
+    return read_triples(FakeResponse(text), max_triples)  # type: ignore
+
+
 class FakeScratch:
     # keeps the graphs in memory, queries on the sample give a fixed output
-    graphs_loaded: dict[str, str] = {}
+    graphs_loaded: dict[str, list[Triple]] = {}
     output = OUTPUT
     # whether UNION branches match and links have an effect on the output
     matches = True
@@ -74,24 +92,32 @@ class FakeScratch:
     def graphs(self) -> list[str]:
         return sorted(self.graphs_loaded)
 
-    def construct(self, sparql: str, graphs: list[str]) -> str:
+    def construct(
+        self,
+        sparql: str,
+        graphs: list[str],
+        max_triples: int | None = None,
+    ) -> list[Triple]:
         assert graphs == [SAMPLE_GRAPH]
         if sparql == "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }":
-            return SAMPLE
+            return parse_ntriples(SAMPLE)
         elif ABLATED in sparql and self.matches:
-            return "".join(
-                line
-                for line in self.output.splitlines(keepends=True)
-                if "<http://o/country>" not in line
+            return parse_ntriples(
+                "".join(
+                    line
+                    for line in self.output.splitlines(keepends=True)
+                    if "<http://o/country>" not in line
+                ),
+                max_triples,
             )
-        return self.output
+        return parse_ntriples(self.output, max_triples)
 
     def ask(self, sparql: str, graphs: list[str]) -> bool:
         assert graphs == [SAMPLE_GRAPH]
         return self.matches
 
-    def load(self, graph: str, ntriples: str, replace: bool = True) -> None:
-        self.graphs_loaded[graph] = ntriples
+    def load(self, graph: str, triples: list[Triple], replace: bool = True) -> None:
+        self.graphs_loaded[graph] = triples
 
     def drop(self, graph: str) -> None:
         self.graphs_loaded.pop(graph, None)
@@ -107,7 +133,10 @@ class FakeScratch:
 
 @pytest.fixture
 def scratch(monkeypatch):
-    FakeScratch.graphs_loaded = {SAMPLE_GRAPH: SAMPLE, draft_graph("old"): OUTPUT}
+    FakeScratch.graphs_loaded = {
+        SAMPLE_GRAPH: parse_ntriples(SAMPLE),
+        draft_graph("old"): parse_ntriples(OUTPUT),
+    }
     FakeScratch.output = OUTPUT
     FakeScratch.matches = True
     monkeypatch.setattr(construct, "Scratch", FakeScratch)
@@ -150,14 +179,16 @@ def output_of(task) -> dict:
     return output
 
 
-def test_parse_ntriples():
+def test_read_triples():
     text = (
         '<http://x/s> <http://x/p> "a \\"b\\"\\n\\u00e4" .\n'
         '_:b1 <http://x/p> "1"^^<http://x/int> .\n\n'
         '<http://x/s> <http://x/p> "hi"@en-US .\n'
         "<http://x/s> <http://x/q> <http://x/o> .\n"
+        "<http://x/s> <http://x/q> <http://x/o> .\n"
     )
-    assert parse_ntriples(text) == [
+    triples = parse_ntriples(text)
+    assert triples == [
         (Binding("uri", "http://x/s"), "http://x/p", Binding("literal", 'a "b"\nä')),
         (
             Binding("bnode", "b1"),
@@ -171,8 +202,15 @@ def test_parse_ntriples():
         ),
         (Binding("uri", "http://x/s"), "http://x/q", Binding("uri", "http://x/o")),
     ]
-    with pytest.raises(ValueError):
+    assert parse_ntriples(format_ntriples(triples)) == triples
+    with pytest.raises(ValueError, match="Invalid N-Triples line"):
         parse_ntriples("<http://x/s> <http://x/p> .")
+    with pytest.raises(ValueError, match="not an IRI"):
+        parse_ntriples('<http://x/s> "p" <http://x/o> .')
+    # duplicates count towards the limit
+    assert len(parse_ntriples(text, 5)) == 4
+    with pytest.raises(ValueError, match="more than 4 triples"):
+        parse_ntriples(text, 4)
 
 
 def test_invalid_iris():
@@ -595,7 +633,7 @@ def test_construct_task(scratch, monkeypatch):
         "instances in the sample:\n- <http://s/City>: 1\n- <http://s/Country>: 1"
     )
     # outputs of earlier runs are gone
-    assert scratch.graphs_loaded == {SAMPLE_GRAPH: SAMPLE}
+    assert scratch.graphs_loaded == {SAMPLE_GRAPH: parse_ntriples(SAMPLE)}
     assert task.output([]) is None
 
     with pytest.raises(FunctionCallException, match="no saved queries"):
@@ -607,7 +645,7 @@ def test_construct_task(scratch, monkeypatch):
     assert result.startswith(
         "Saved query cities. On the sample it produces 4 triples for 1 subjects"
     )
-    assert scratch.graphs_loaded[draft_graph("cities")] == OUTPUT
+    assert scratch.graphs_loaded[draft_graph("cities")] == parse_ntriples(OUTPUT)
     assert call(task, "list_constructs") == (
         "Saved queries:\n- cities: 4 triples on the sample"
     )
@@ -653,6 +691,23 @@ def test_construct_task(scratch, monkeypatch):
     assert draft_graph("countries") not in scratch.graphs_loaded
     with pytest.raises(FunctionCallException, match="No saved query countries"):
         call(task, "get_construct", name="countries")
+
+
+def test_too_many_triples(scratch, monkeypatch):
+    # an output like a cross product is not stored
+    monkeypatch.setenv("GRASP_SCRATCH_ACCESS_TOKEN", "token")
+    monkeypatch.setattr(construct, "MAX_TRIPLES", 3)
+    task = get_task("construct", [manager()], config())
+    assert isinstance(task, ConstructTask)
+    task.setup("Remodel.")
+    with pytest.raises(FunctionCallException) as error:
+        call(task, "test_construct", name="cities", sparql=CITIES)
+    assert str(error.value) == (
+        "The query failed on the sample:\nIt produces more than 3 triples, "
+        "which usually means a cross product"
+    )
+    assert draft_graph("cities") not in scratch.graphs_loaded
+    assert not task.drafts
 
 
 def test_submit_in_last_step(scratch, monkeypatch):
