@@ -90,7 +90,7 @@ class NameArgs(BaseModel):
 
 
 class ExecuteOutputArgs(BaseModel):
-    sparql: str = Field(description="The SPARQL SELECT or ASK query to execute")
+    sparql: str = Field(description="The SPARQL query to execute")
 
 
 class Explanation(BaseModel):
@@ -111,7 +111,7 @@ def execute_output_definition() -> FunctionDefinition:
     return FunctionDefinition(
         "execute_output",
         """\
-Execute a SPARQL SELECT or ASK query on the output of the saved CONSTRUCT \
+Execute a SPARQL query on the output of the saved CONSTRUCT \
 queries, as produced by their last tests on the sample of the knowledge graph. \
 The outputs of all queries form one graph.
 
@@ -217,8 +217,8 @@ only read from {kg}."""
     return info
 
 
-def rules() -> list[str]:
-    return [
+def rules(shapes: bool, qlever: bool) -> list[str]:
+    rules = [
         "Give every entity an rdf:type and an rdfs:label, but never make the "
         "label a precondition for its other triples.",
         "Where a value can be missing for an entity, produce it independently, "
@@ -247,7 +247,26 @@ def rules() -> list[str]:
         "have to work on the full knowledge graph.",
         "After feedback, change a query by testing its new version under the "
         "same name, remove queries that are no longer needed, and submit again.",
+        "Bind each variable only once in a query, and combine alternative "
+        "values with COALESCE instead of binding the same variable again.",
+        "A string that holds a list of several values can stay one literal "
+        "where splitting it is not reliably possible.",
+        "Your only budget are the steps and the time shown after function "
+        "calls. There is no limit on tokens or on the length of the "
+        "conversation, so use the remaining steps to complete the queries.",
     ]
+    if qlever:
+        rules.append(
+            "The knowledge graph runs on QLever, where a FILTER inside an "
+            "OPTIONAL does not see variables bound outside of it. Use BIND "
+            "or a condition in the enclosing group instead."
+        )
+    if shapes:
+        rules.append(
+            "Use get_class_shape to see all properties of a class with their "
+            "values and targets, it is cheaper than listing them with SPARQL."
+        )
+    return rules
 
 
 @dataclass
@@ -395,18 +414,14 @@ def execute_output(
     fn_args: dict,
 ) -> ToolCallResult:
     sparql = ExecuteOutputArgs.model_validate(fn_args).sparql
-    if query_type(sparql, output.sparql_parser) not in ("select", "ask"):
-        raise FunctionCallException("Only SELECT and ASK queries are supported")
-
     result = execute_sparql(
         [output],
         output.kg,
         sparql,
-        config.result_max_rows,
-        config.result_max_columns,
+        config.execute_max_rows,
+        config.execute_max_columns,
         request_timeout=config.sparql_request_timeout,
         read_timeout=config.sparql_read_timeout,
-        sparql_result_max_rows=config.sparql_result_max_rows,
     )
     return result.tool_result()
 
@@ -460,7 +475,10 @@ class ConstructTask(GraspTask):
         return system_information(self.manager.kg, others)
 
     def rules(self) -> list[str]:
-        return rules()
+        return rules(
+            self.manager.shapes is not None,
+            self.manager.backend == "qlever",
+        )
 
     def function_definitions(self) -> list[FunctionDefinition]:
         return functions()

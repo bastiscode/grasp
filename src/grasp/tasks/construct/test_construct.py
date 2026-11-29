@@ -584,8 +584,6 @@ def test_feedback_task(scratch, monkeypatch, max_steps: int):
         "default-graph-uri": [draft_graph("cities")]
     }
     assert feedback.output_manager.prefixes["o"] == "http://o/"
-    with pytest.raises(FunctionCallException, match="Only SELECT and ASK"):
-        feedback.call_function("execute_output", {"sparql": CITIES}, set(), None)
     args = {"status": "done", "feedback": "Fine."}
     assert feedback.call_function("give_feedback", args, set(), None) == "Stopping"
 
