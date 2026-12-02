@@ -8,7 +8,8 @@ from grasp.configs import GraspConfig, KgConfig, KgInfo
 from grasp.core import generate
 from grasp.manager import KgManager
 from grasp.model import Model, Response, ToolCall
-from grasp.sparql.types import AskResult, Binding, SelectResult
+from grasp.sparql.execute import SparqlExecuteException, stream_result
+from grasp.sparql.types import AskResult, Binding, ResultFormat, SelectResult
 from grasp.tasks import get_task
 from grasp.tasks.construct import (
     ABLATED,
@@ -34,8 +35,7 @@ from grasp.tasks.construct.scratch import (
     Triple,
     draft_graph,
     format_ntriples,
-    invalid_iris,
-    read_triples,
+    graph_triples,
 )
 from grasp.utils import FunctionCallException
 
@@ -76,7 +76,13 @@ class FakeResponse:
 
 
 def parse_ntriples(text: str, max_triples: int | None = None) -> list[Triple]:
-    return read_triples(FakeResponse(text), max_triples)  # type: ignore
+    result = stream_result(
+        "CONSTRUCT",
+        FakeResponse(text),  # type: ignore
+        ResultFormat.NTRIPLES,
+        sparql_result_max_rows=max_triples,
+    )
+    return graph_triples(result)
 
 
 class FakeScratch:
@@ -179,7 +185,7 @@ def output_of(task) -> dict:
     return output
 
 
-def test_read_triples():
+def test_graph_triples():
     text = (
         '<http://x/s> <http://x/p> "a \\"b\\"\\n\\u00e4" .\n'
         '_:b1 <http://x/p> "1"^^<http://x/int> .\n\n'
@@ -203,22 +209,10 @@ def test_read_triples():
         (Binding("uri", "http://x/s"), "http://x/q", Binding("uri", "http://x/o")),
     ]
     assert parse_ntriples(format_ntriples(triples)) == triples
-    with pytest.raises(ValueError, match="Invalid N-Triples line"):
-        parse_ntriples("<http://x/s> <http://x/p> .")
-    with pytest.raises(ValueError, match="not an IRI"):
-        parse_ntriples('<http://x/s> "p" <http://x/o> .')
-    # duplicates count towards the limit
-    assert len(parse_ntriples(text, 5)) == 4
-    with pytest.raises(ValueError, match="more than 4 triples"):
-        parse_ntriples(text, 4)
-
-
-def test_invalid_iris():
-    triples = parse_ntriples(
-        "<http://x/a b> <http://x/p> <http://x/o> .\n"
-        '<http://x/s> <http://x/p> "a b" .\n'
-    )
-    assert invalid_iris(triples) == ["http://x/a b"]
+    # duplicates do not count towards the limit
+    assert len(parse_ntriples(text, 4)) == 4
+    with pytest.raises(SparqlExecuteException, match="exceeded 3 rows"):
+        parse_ntriples(text, 3)
 
 
 def test_format_triples():
@@ -657,7 +651,7 @@ def test_construct_task(scratch, monkeypatch):
     with pytest.raises(FunctionCallException, match="no triples"):
         call(task, "test_construct", name="cities", sparql=CITIES)
     scratch.output = "<http://o/a b> <http://o/p> <http://o/c> .\n"
-    with pytest.raises(FunctionCallException, match="invalid IRIs"):
+    with pytest.raises(FunctionCallException, match="Invalid N-Triples line"):
         call(task, "test_construct", name="cities", sparql=CITIES)
     assert len(task.drafts["cities"].triples) == 4
 
@@ -694,7 +688,7 @@ def test_construct_task(scratch, monkeypatch):
 
 
 def test_too_many_triples(scratch, monkeypatch):
-    # an output like a cross product is not stored
+    # an output too large for the scratch server is not stored
     monkeypatch.setenv("GRASP_SCRATCH_ACCESS_TOKEN", "token")
     monkeypatch.setattr(construct, "MAX_TRIPLES", 3)
     task = get_task("construct", [manager()], config())
@@ -703,8 +697,7 @@ def test_too_many_triples(scratch, monkeypatch):
     with pytest.raises(FunctionCallException) as error:
         call(task, "test_construct", name="cities", sparql=CITIES)
     assert str(error.value) == (
-        "The query failed on the sample:\nIt produces more than 3 triples, "
-        "which usually means a cross product"
+        "The query failed on the sample:\nSPARQL result exceeded 3 rows"
     )
     assert draft_graph("cities") not in scratch.graphs_loaded
     assert not task.drafts

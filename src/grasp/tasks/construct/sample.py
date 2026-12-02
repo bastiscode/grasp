@@ -8,8 +8,7 @@ from grasp.sparql.types import SelectResult
 from grasp.tasks.construct.scratch import (
     SAMPLE_GRAPH,
     Scratch,
-    construct,
-    read_triples,
+    graph_triples,
 )
 
 RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
@@ -145,8 +144,12 @@ ORDER BY SHA1(CONCAT(STR(?s), "{self.config.seed}")) LIMIT {limit} }}"""
     def copy(self, sparql: str) -> tuple[int, set[str]]:
         # adds the result to the sample, returns its size and the IRIs its
         # triples link to
-        response = construct(self.manager, sparql, self.config.timeout)
-        triples = read_triples(response)
+        result = self.manager.execute_sparql(
+            sparql,
+            request_timeout=(6.0, self.config.timeout),
+            read_timeout=self.config.timeout,
+        )
+        triples = graph_triples(result)
         if triples:
             self.scratch.load(SAMPLE_GRAPH, triples, replace=False)
 

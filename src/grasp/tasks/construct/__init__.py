@@ -37,13 +37,11 @@ from grasp.tasks.construct.checks import (
 from grasp.tasks.construct.sample import SampleConfig
 from grasp.tasks.construct.scratch import (
     GRAPHS,
-    INVALID_IRI,
     SAMPLE_GRAPH,
     Scratch,
     Triple,
     construct,
     draft_graph,
-    invalid_iris,
 )
 from grasp.utils import FunctionCallException, clip, format_list
 
@@ -53,8 +51,11 @@ MAX_EXAMPLES = 3
 # characters of a subject or object in examples
 MAX_TERM = 60
 
-# outputs on the sample with more triples are not read, they are usually
-# cross products and too large to store on the scratch server
+# characters not allowed in IRIs, N-Triples can still have them as escapes
+INVALID_IRI = re.compile(r'[\x00-\x20<>"{}|^`\\]')
+
+# outputs on the sample with more triples are not read, they are too large
+# to store on the scratch server
 MAX_TRIPLES = 2_000_000
 
 # namespaces of rdf, rdfs, owl and xsd, their terms are not looked up in
@@ -640,13 +641,6 @@ Classes of the knowledge graph with their number of instances in the sample:
         if not draft.triples:
             raise FunctionCallException("The query produces no triples on the sample")
 
-        invalid = invalid_iris(draft.triples)
-        if invalid:
-            raise FunctionCallException(f"""\
-The query produces {len(invalid):,} invalid IRIs, encode the values they are \
-built from, e.g. with ENCODE_FOR_URI:
-{format_list(f"<{clip(iri, MAX_TERM)}>" for iri in invalid[:MAX_EXAMPLES])}""")
-
         try:
             notes = self.analyze(draft)
         except Exception as e:
@@ -784,7 +778,7 @@ def materialize(
     with open(path, "wb") as out:
         for query in queries:
             num_triples = 0
-            response = construct(manager, query["sparql"], timeout, stream=True)
+            response = construct(manager, query["sparql"], timeout)
             for chunk in response.iter_content(chunk_size=1 << 20):
                 out.write(chunk)
                 num_triples += chunk.count(b"\n")
