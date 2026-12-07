@@ -3,7 +3,7 @@ from typing import Any
 
 from grammar_utils.parse import LR1Parser  # type: ignore
 
-from grasp.sparql.types import Binding, SelectRow
+from grasp.sparql.types import Binding, Row
 from grasp.sparql.utils import (
     SparqlException,
     char_offset,
@@ -418,7 +418,7 @@ def binding_to_sparql(binding: Binding) -> str | None:
 
 def row_values(
     plan: WitnessPlan,
-    row: SelectRow | None,
+    row: Row | None,
     bind_literals: bool = True,
 ) -> str:
     if row is None:
@@ -455,7 +455,7 @@ def row_values(
 
 def witness_query(
     plan: WitnessPlan,
-    row: SelectRow | None,
+    row: Row | None,
     limit: int,
     bind_literals: bool = True,
 ) -> str:
@@ -471,7 +471,7 @@ def witness_query(
     return " ".join(part for part in parts if part)
 
 
-def matches_row(plan: WitnessPlan, row: SelectRow, witness_row: SelectRow) -> bool:
+def matches_row(plan: WitnessPlan, row: Row, witness_row: Row) -> bool:
     # client-side check of the bindable variables, used when literals could
     # not be bound in the witness query itself
     variables = plan.bindable if plan.bindable is not None else list(row)
@@ -494,7 +494,7 @@ def is_marker(var: str) -> bool:
 
 def resolve(
     term: str,
-    row: SelectRow,
+    row: Row,
     parser: LR1Parser,
     prefixes: dict[str, str],
 ) -> Binding | None:
@@ -510,7 +510,7 @@ def resolve(
 
 def instantiate(
     plan: WitnessPlan,
-    rows: list[SelectRow],
+    rows: list[Row],
     parser: LR1Parser,
     prefixes: dict[str, str],
 ) -> list[Witness]:

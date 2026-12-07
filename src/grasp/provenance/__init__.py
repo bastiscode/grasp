@@ -27,7 +27,7 @@ from grasp.provenance.witness import (
     witness_query,
 )
 from grasp.shapes import load_setup_patterns
-from grasp.sparql.types import AskResult, Binding, SelectResult, SelectRow
+from grasp.sparql.types import AskResult, Binding, SelectResult, Row
 from grasp.utils import clip, get_index_dir
 
 # witness queries should be cheap, so use shorter timeouts than for the
@@ -40,7 +40,7 @@ WITNESS_READ_TIMEOUT = 5.0
 WITNESS_POOL = 100
 
 
-def has_literal(row: SelectRow) -> bool:
+def has_literal(row: Row) -> bool:
     return any(binding.typ == "literal" for binding in row.values())
 
 
@@ -240,7 +240,7 @@ def expand_witness_paths(
 def summarize_paths(
     manager: KgManager,
     plan: WitnessPlan,
-    witness_rows: list[SelectRow],
+    witness_rows: list[Row],
     prefixes: dict[str, str],
     max_length: int,
     request_timeout: float | tuple[float, float] | None,
@@ -314,7 +314,7 @@ def summarize_paths(
                 break
 
             assert isinstance(result, SelectResult)
-            first: dict[tuple[str, str], SelectRow] = {}
+            first: dict[tuple[str, str], Row] = {}
             for row in result.rows():
                 s = binding_to_sparql(row["_path_s"]) if "_path_s" in row else None
                 o = binding_to_sparql(row["_path_o"]) if "_path_o" in row else None
@@ -352,7 +352,7 @@ def summarize_paths(
 
 def hidden_subquery_patterns(
     plan: WitnessPlan,
-    witness_rows: list[SelectRow],
+    witness_rows: list[Row],
 ) -> list[str]:
     # patterns inside subqueries with a variable that no witness binds,
     # because the subquery does not return it
@@ -454,7 +454,7 @@ def witness_to_dict(
     }
 
 
-def row_to_dict(manager: KgManager, row: SelectRow) -> dict[str, Any]:
+def row_to_dict(manager: KgManager, row: Row) -> dict[str, Any]:
     return {var: label_binding(manager, b) for var, b in row.items()}
 
 
@@ -466,7 +466,7 @@ def compute_witnesses(
     max_witnesses: int = 3,
     request_timeout: float | tuple[float, float] | None = WITNESS_REQUEST_TIMEOUT,
     read_timeout: float | None = WITNESS_READ_TIMEOUT,
-    rows: list[tuple[int, SelectRow]] | None = None,
+    rows: list[tuple[int, Row]] | None = None,
     witness_pool: int = WITNESS_POOL,
     max_types: int = 3,
     max_path_length: int = 4,
@@ -485,7 +485,7 @@ def compute_witnesses(
 
     prefixes = {**manager.prefixes, **plan.prefixes}
 
-    selected: list[tuple[int, SelectRow | None]]
+    selected: list[tuple[int, Row | None]]
     if rows is not None:
         selected = list(rows)
     elif isinstance(result, AskResult):
@@ -506,7 +506,7 @@ def compute_witnesses(
     ] = []
     # entity values per variable over all candidate witnesses of a row
     pool_values: dict[int, dict[str, set[str]]] = {}
-    all_witness_rows: list[SelectRow] = []
+    all_witness_rows: list[Row] = []
     for number, row in selected:
         query = witness_query(plan, row, witness_pool)
         entry: dict[str, Any] = {

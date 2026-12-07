@@ -1,7 +1,7 @@
 import itertools
 from dataclasses import dataclass
 
-from grasp.sparql.types import Binding, SelectRow
+from grasp.sparql.types import Binding, Row
 
 # upper bound on the number of chains tried per path
 MAX_CHAINS = 32
@@ -224,7 +224,7 @@ def chain_steps(
     index: int,
     subject: Binding,
     obj: Binding,
-    row: SelectRow,
+    row: Row,
 ) -> list[tuple[Binding, Binding]] | None:
     # (from, to) nodes of each step in chain order, from subject to object,
     # for a result row of the expansion query
