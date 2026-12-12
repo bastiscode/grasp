@@ -293,8 +293,9 @@ list(kg="wikidata", property="wdt:P19")""",
 Explain a SPARQL query for given values of some of its variables: where \
 each knowledge graph item of the query was first shown and used in the \
 previous function calls, and the knowledge graph triples behind the \
-values. Use it to check results that are unexpected or should be \
-double-checked.
+values, or which part of the query no solution with the values passes. \
+Use it to check results that are unexpected or should be double-checked, \
+or why an expected value is missing.
 
 For example, to explain why Albert Einstein is among the physicists \
 born in Germany in Wikidata, do the following:
