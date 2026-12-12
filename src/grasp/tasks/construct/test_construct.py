@@ -4,13 +4,26 @@ import grasp.tasks.construct as construct
 from grasp.configs import GraspConfig, KgConfig, KgInfo
 from grasp.manager import KgManager
 from grasp.sparql.execute import SparqlExecuteException, stream_result
-from grasp.sparql.types import Binding, ResultFormat
+from grasp.sparql.types import AskResult, Binding, ResultFormat, SelectResult
 from grasp.tasks import get_task
 from grasp.tasks.construct import (
+    ABLATED,
     ConstructTask,
     format_triples,
     prepare_query,
+    union_branches,
+    without_property,
 )
+from grasp.tasks.construct.checks import (
+    Explanation,
+    Vocabulary,
+    check_output,
+    format_finding,
+    format_report,
+    source_profile,
+    value_keys,
+)
+from grasp.tasks.construct.sample import RDF_TYPE
 from grasp.tasks.construct.scratch import (
     SAMPLE_GRAPH,
     Triple,
@@ -70,6 +83,8 @@ class FakeScratch:
     # keeps the graphs in memory, queries on the sample give a fixed output
     graphs_loaded: dict[str, list[Triple]] = {}
     output = OUTPUT
+    # whether UNION branches match and links have an effect on the output
+    matches = True
 
     def __init__(self, endpoint: str, timeout: float = 60.0) -> None:
         self.endpoint = endpoint
@@ -86,7 +101,20 @@ class FakeScratch:
         assert graphs == [SAMPLE_GRAPH]
         if sparql == "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }":
             return parse_ntriples(SAMPLE)
+        elif ABLATED in sparql and self.matches:
+            return parse_ntriples(
+                "".join(
+                    line
+                    for line in self.output.splitlines(keepends=True)
+                    if "<http://o/country>" not in line
+                ),
+                max_triples,
+            )
         return parse_ntriples(self.output, max_triples)
+
+    def ask(self, sparql: str, graphs: list[str]) -> bool:
+        assert graphs == [SAMPLE_GRAPH]
+        return self.matches
 
     def load(self, graph: str, triples: list[Triple], replace: bool = True) -> None:
         self.graphs_loaded[graph] = triples
@@ -110,6 +138,7 @@ def scratch(monkeypatch):
         draft_graph("old"): parse_ntriples(OUTPUT),
     }
     FakeScratch.output = OUTPUT
+    FakeScratch.matches = True
     monkeypatch.setattr(construct, "Scratch", FakeScratch)
     return FakeScratch
 
@@ -202,6 +231,298 @@ def test_format_triples():
     assert lines[-1] == "- ... and 10 more"
 
 
+def test_value_keys():
+    assert value_keys("1.0") & value_keys(" 1 ")
+    assert not value_keys("1.0") & value_keys("10")
+    assert value_keys("nan") == {"nan"}
+
+
+def test_source_profile():
+    source = source_profile(parse_ntriples(SAMPLE))
+    assert source.classes == {"http://s/City": 1, "http://s/Country": 1}
+    # without the triples about the classes
+    assert set(source.properties) == {
+        "http://s/name",
+        "http://s/population",
+        "http://s/founded",
+        "http://s/country",
+    }
+    assert source.properties["http://s/name"].values == {"Freiburg", "Germany"}
+    assert source.properties["http://s/country"].links == 1
+
+
+def test_check_output():
+    source = source_profile(parse_ntriples(SAMPLE))
+    triples = parse_ntriples(OUTPUT)
+    report = check_output(source, triples, {}, [], {}, Vocabulary())
+    coverage = {cov.iri: cov for cov in report.coverage}
+    # the number in another format, one name as label and one in an IRI
+    assert coverage["http://s/population"].matched == 1
+    assert coverage["http://s/name"].matched == 2
+    assert coverage["http://s/founded"].missing == ["1120-01-01 00:00:00"]
+    # no value of the date and no use of the link
+    [error] = report.errors
+    assert error.groups == {"http://s/City": ["http://s/country", "http://s/founded"]}
+    assert report.output_classes == {"http://o/City": 1}
+
+    warnings = [f.message for f in report.findings if f.level == "warning"]
+    assert warnings == [
+        "3 classes and properties without rdfs:label",
+        "1 IRIs linked by <http://o/country> that no query describes "
+        "(targets outside of the sample can be a reason)",
+    ]
+
+    explanations = [
+        Explanation(properties=["<http://s/founded>"], explanation="Converted.")
+    ]
+    empty = {"cities": ["{ ?row a <http://s/Town> }"]}
+    report = check_output(
+        source,
+        triples,
+        {"http://s/country": 1},
+        explanations,
+        empty,
+        Vocabulary(),
+    )
+    assert not report.errors
+    formatted = format_report(report)
+    assert (
+        "- <http://s/founded>: 0 of 1 values in the output, missing e.g. "
+        '"1120-01-01 00:00:00"; explained\n\n'
+        "Explanations from the submission:\n"
+        "- 1 properties, in <http://s/>: founded; explanation: Converted."
+    ) in formatted
+    assert "1 links, used" not in formatted
+    assert (
+        "- 1 UNION branches of query cities match nothing on the sample: "
+        "{ ?row a <http://s/Town> }"
+    ) in formatted
+    assert "(3 other properties have all values in the output" in formatted
+
+    report = check_output(
+        source,
+        triples,
+        {},
+        [Explanation(properties=["http://s/nope"], explanation="Unknown.")],
+        {},
+        Vocabulary(),
+    )
+    assert [error.examples for error in report.errors][0] == ["http://s/nope"]
+
+    # fewer triples depend on the links than there are links
+    source.properties["http://s/country"].triples = 5
+    report = check_output(
+        source,
+        triples,
+        {"http://s/country": 3},
+        explanations,
+        {},
+        Vocabulary(),
+    )
+    formatted = format_report(report)
+    assert (
+        "- 1 properties of the knowledge graph have more triples in the "
+        "sample than triples in the output of a query that depend on them, "
+        "check that nothing is dropped (several of their triples leading to "
+        "the same triple of the output is a harmless reason). By the class of "
+        "their subjects:\n  - <http://s/City>: 1 properties, in <http://s/>: country"
+    ) in formatted
+    assert (
+        "- <http://s/country>: 1 links, used; 3 triples of the output depend "
+        "on its 5 triples"
+    ) in formatted
+
+
+def test_explanations():
+    source = source_profile(parse_ntriples(SAMPLE))
+    triples = parse_ntriples(OUTPUT)
+
+    def check(*explanations: tuple[list[str], str]):
+        return check_output(
+            source,
+            triples,
+            {},
+            [
+                Explanation(properties=iris, explanation=text)
+                for iris, text in explanations
+            ],
+            {},
+            Vocabulary(),
+        )
+
+    # a namespace covers the properties in it without all values in the output,
+    # a full IRI comes first
+    report = check(
+        (["<http://s/>"], "Not needed."),
+        (["http://s/founded"], "Converted."),
+    )
+    assert not report.errors
+    explained = {cov.iri: cov.explanation for cov in report.coverage}
+    assert explained == {
+        "http://s/country": "Not needed.",
+        "http://s/founded": "Converted.",
+        "http://s/name": None,
+        "http://s/population": None,
+    }
+    assert (
+        "Explanations from the submission:\n"
+        "- 1 properties, in <http://s/>: country; explanation: Not needed.\n"
+        "- 1 properties, in <http://s/>: founded; explanation: Converted."
+    ) in format_report(report)
+
+    # entries that match nothing
+    report = check((["http://s/nope", "http://x/", "http://o/"], "Typo."))
+    [unmatched, unexplained] = report.errors
+    assert unmatched.examples == ["http://s/nope", "http://x/", "http://o/"]
+    assert unexplained.groups == {
+        "http://s/City": ["http://s/country", "http://s/founded"]
+    }
+
+
+def test_grouped_report():
+    # class i has the properties 0 to i in its own namespace, one more
+    # property has a subject without a class
+    lines = ['<http://s/x> <http://s/other> "x" .']
+    for i in range(15):
+        lines.append(f"<http://s/{i}> <{RDF_TYPE}> <http://s/C{i}> .")
+        lines += [f'<http://s/{i}> <http://s/c{i}/p{j}> "{j}" .' for j in range(i + 1)]
+    source = source_profile(parse_ntriples("\n".join(lines)))
+    assert source.properties["http://s/c3/p0"].classes == {"http://s/C3": 1}
+    report = check_output(source, [], {}, [], {}, Vocabulary())
+    [error] = report.errors
+    assert len(error.groups) == 16
+    assert error.groups[""] == ["http://s/other"]
+    assert format_finding(error).split("\n")[1:] == [
+        "  - <http://s/C14>: 15 properties, in <http://s/c14/>: p0, p1, p10, "
+        "p11, p12, p13, p14, p2, p3, p4 and 5 more",
+        *[
+            f"  - <http://s/C{i}>: {i + 1:,} properties, in <http://s/c{i}/>: "
+            + ", ".join(sorted(f"p{j}" for j in range(i + 1))[:10])
+            + (f" and {i - 9} more" if i > 9 else "")
+            for i in range(13, 4, -1)
+        ],
+        "  - ... and 6 more classes with 16 properties",
+    ]
+
+    # at most 5 properties of the 10 largest classes
+    formatted = format_report(report)
+    assert (
+        "- <http://s/C14>: 15 properties\n"
+        '  - <http://s/c14/p0>: 0 of 1 values in the output, missing e.g. "0"\n'
+    ) in formatted
+    assert (
+        '  - <http://s/c14/p12>: 0 of 1 values in the output, missing e.g. "12"\n'
+        "  - ... and 10 more\n- <http://s/C13>: 14 properties"
+    ) in formatted
+    assert "- ... and 6 more classes with 16 properties" in formatted
+    assert "without a class" not in formatted
+
+
+def test_output_findings():
+    triples = parse_ntriples(
+        "<http://o/a> <http://o/p> _:b .\n"
+        '<http://o/a> <http://o/p> "1" .\n'
+        '<http://o/p> <http://www.w3.org/2000/01/rdf-schema#label> "p" .\n'
+    )
+    report = check_output(source_profile([]), triples, {}, [], {}, Vocabulary())
+    assert [finding.message for finding in report.findings] == [
+        "1 entities without rdf:type",
+        "1 entities without rdfs:label",
+        "1 blank nodes, they have no stable identity across queries",
+        "<http://o/p> has objects of different kinds",
+    ]
+
+
+def test_value_findings():
+    xsd = "http://www.w3.org/2001/XMLSchema#"
+    lines = ['<http://o/c/DE> <http://www.w3.org/2000/01/rdf-schema#label> "Germany" .']
+    for i in range(10):
+        lines += [
+            f'<http://o/{i}> <http://o/year> "{1980 + i}.0"^^<{xsd}decimal> .',
+            f'<http://o/{i}> <http://o/area> "{i}.5"^^<{xsd}decimal> .',
+            f'<http://o/{i}> <http://o/founded> "{1980 + i}.0"^^<{xsd}gYear> .',
+            f'<http://o/{i}> <http://o/code> "{i}" .',
+            f'<http://o/{i}> <http://o/country> "Germany" .',
+            f'<http://o/{i}> <http://o/range> "Range {i % 3}" .',
+            f'<http://o/{i}> <http://o/name> "Name {i}" .',
+        ]
+    report = check_output(
+        source_profile([]),
+        parse_ntriples("\n".join(lines)),
+        {},
+        [],
+        {},
+        Vocabulary(),
+    )
+    messages = [
+        f"{finding.message}: {', '.join(finding.examples)}"
+        for finding in report.findings
+        if "<http://o/" in finding.message and "linked by" not in finding.message
+    ]
+    assert messages == [
+        "All 10 values of <http://o/code> are strings that look like numbers: "
+        '"0", "1", "2"',
+        "10 of 10 strings of <http://o/country> are labels of other entities in "
+        "the output, check whether they refer to them and should be links: "
+        '"Germany"',
+        "10 values of <http://o/founded> are not valid for their datatype "
+        'xsd:gYear: "1980.0", "1981.0", "1982.0"',
+        "<http://o/range> has only 3 distinct strings in 10 triples, check "
+        "whether they name things that should be entities of their own: "
+        '"Range 0", "Range 1", "Range 2"',
+        "All 10 values of <http://o/year> are whole numbers with the datatype "
+        "xsd:decimal, check whether they are fractional by nature or need "
+        'another datatype: "1980.0", "1981.0", "1982.0"',
+    ]
+
+
+def ontology() -> KgManager:
+    # another knowledge graph that defines one class
+    other = KgManager("ontology", endpoint="http://localhost:3")
+
+    def execute_sparql(sparql: str, **kwargs):
+        if sparql.startswith("ASK"):
+            return AskResult(boolean="http://v/" in sparql)
+        assert "<http://o/country>" in sparql and "rdf-schema#label" not in sparql
+        iris = ["http://v/City"] if "<http://v/City>" in sparql else []
+        bindings: list[dict | None] = [
+            {"s": {"type": "uri", "value": iri}} for iri in iris
+        ]
+        return SelectResult(["s"], bindings)
+
+    other.execute_sparql = execute_sparql  # type: ignore
+    return other
+
+
+def test_vocabulary(scratch, monkeypatch):
+    monkeypatch.setenv("GRASP_SCRATCH_ACCESS_TOKEN", "token")
+    task = get_task("construct", [manager(), ontology()], config())
+    assert isinstance(task, ConstructTask)
+    assert "knowledge graphs (ontology) provide" in task.system_information()
+    task.setup("Remodel.")
+    scratch.output = OUTPUT.replace("<http://o/City>", "<http://v/City>").replace(
+        "<http://o/population>", "<http://v/population>"
+    )
+    scratch.output += (
+        "<http://o/country> <http://www.w3.org/2000/01/rdf-schema#range> "
+        "<http://v/City> .\n"
+    )
+    sparql = CITIES.replace("o:City", "<http://v/City>")
+    call(task, "test_construct", name="cities", sparql=sparql)
+    report = call(task, "check_output")
+    assert "- <http://v/City>: 1, defined in ontology" in report
+    assert (
+        "- 1 classes and properties in a namespace of ontology that it does "
+        "not define: http://v/population"
+    ) in report
+    assert "linked by <http://www.w3.org/2000/01/rdf-schema#range>" not in report
+    # what another knowledge graph defines needs no label
+    assert (
+        "- 2 classes and properties without rdfs:label: http://o/country, "
+        "http://v/population"
+    ) in report
+
+
 @pytest.mark.parametrize(
     "sparql, error",
     [
@@ -210,6 +531,7 @@ def test_format_triples():
         ("CONSTRUCT { ?s ?p ?o } FROM <http://g> WHERE { ?s ?p ?o }", "FROM"),
         ("CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ?g { ?s ?p ?o } }", "GRAPH"),
         ("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p", "Failed to parse"),
+        ("CONSTRUCT { ?s x:p ?o } WHERE { ?s ?p ?o }", "prefixes"),
     ],
 )
 def test_prepare_query_rejects(sparql: str, error: str):
@@ -219,11 +541,67 @@ def test_prepare_query_rejects(sparql: str, error: str):
 
 def test_prepare_query():
     # a limit in a subquery is fine
-    sparql = (
+    draft = prepare_query(
+        manager(),
         "PREFIX o: <http://o/> CONSTRUCT { ?s o:p ?o } WHERE "
-        "{ { SELECT ?s ?o WHERE { ?s <http://s/name> ?o } LIMIT 3 } }"
+        "{ { SELECT ?s ?o WHERE { ?s <http://s/name> ?o } LIMIT 3 } }",
     )
-    prepare_query(manager(), sparql)
+    assert draft.prefixes["o"] == "http://o/"
+    assert draft.iris == {"http://o/p", "http://s/name"}
+
+
+def test_without_property():
+    sparql = """\
+PREFIX s: <http://s/>
+CONSTRUCT { ?row s:country ?other }
+WHERE { ?row <http://s/country> ?other ; s:name ?name . ?other s:country ?x }"""
+    assert without_property(manager(), sparql, "http://s/country") == (
+        f"PREFIX s: <http://s/> CONSTRUCT {{ ?row {ABLATED} ?other }} "
+        f"WHERE {{ ?row {ABLATED} ?other ; s:name ?name . ?other {ABLATED} ?x }}"
+    )
+
+
+def test_union_branches():
+    sparql = """\
+PREFIX s: <http://s/>
+CONSTRUCT { ?s s:p ?o }
+WHERE {
+  { ?s s:a ?o } UNION { ?s s:b ?o { ?o s:c ?x } UNION { ?o s:d ?x } } UNION { ?s s:e ?o }
+  OPTIONAL { { ?s s:f ?y } }
+}"""
+    assert union_branches(manager(), sparql) == [
+        "PREFIX s: <http://s/> ASK { ?s s:a ?o }",
+        "PREFIX s: <http://s/> ASK { ?s s:b ?o { ?o s:c ?x } UNION { ?o s:d ?x } }",
+        "PREFIX s: <http://s/> ASK { ?o s:c ?x }",
+        "PREFIX s: <http://s/> ASK { ?o s:d ?x }",
+        "PREFIX s: <http://s/> ASK { ?s s:e ?o }",
+    ]
+    assert union_branches(manager(), CITIES) == []
+
+
+def test_query_without_effect(scratch, monkeypatch):
+    # the link has no effect on the output and the branches match nothing
+    monkeypatch.setenv("GRASP_SCRATCH_ACCESS_TOKEN", "token")
+    task = get_task("construct", [manager()], config())
+    task.setup("Remodel.")
+    scratch.matches = False
+    sparql = CITIES.replace(
+        "?row a <http://s/City> ;",
+        "{ ?row a <http://s/City> } UNION { ?row a <http://s/Town> } ?row",
+    )
+    result = call(task, "test_construct", name="cities", sparql=sparql)
+    assert "2 of 2 UNION branches match nothing on the sample:" in result
+    assert "- { ?row a <http://s/Town> }" in result
+    assert "The output is the same without these properties" in result
+    assert result.endswith("- <http://s/country>")
+
+    report = call(task, "check_output")
+    assert "2 UNION branches of query cities match nothing" in report
+    assert "<http://s/country>: 1 links, without effect on the output" in report
+    with pytest.raises(
+        FunctionCallException, match="2 properties, in <http://s/>: country, founded"
+    ):
+        call(task, "submit_construct", explanations=[])
 
 
 def test_construct_task(scratch, monkeypatch):
@@ -239,7 +617,7 @@ def test_construct_task(scratch, monkeypatch):
     assert task.output([]) is None
 
     with pytest.raises(FunctionCallException, match="no saved queries"):
-        call(task, "submit_construct")
+        call(task, "submit_construct", explanations=[])
     with pytest.raises(FunctionCallException, match="letters, digits"):
         call(task, "test_construct", name="my query", sparql=CITIES)
 
@@ -252,7 +630,7 @@ def test_construct_task(scratch, monkeypatch):
         "Saved queries:\n- cities: 4 triples on the sample"
     )
     assert CITIES in call(task, "get_construct", name="cities")
-    assert not output_of(task)["submitted"]
+    assert "Errors, the queries cannot be submitted" in call(task, "check_output")
 
     # a failed test keeps the saved query
     scratch.output = ""
@@ -263,11 +641,27 @@ def test_construct_task(scratch, monkeypatch):
         call(task, "test_construct", name="cities", sparql=CITIES)
     assert len(task.drafts["cities"].triples) == 4
 
-    assert call(task, "submit_construct") == "Submitted 1 queries"
+    # the link is used by the query, the date is not in the output
+    with pytest.raises(
+        FunctionCallException,
+        match=r"<http://s/City>: 1 properties, in <http://s/>: founded$",
+    ) as error:
+        call(task, "submit_construct", explanations=[])
+    assert "country" not in str(error.value)
+    assert not task.done("submit_construct")
+    assert not output_of(task)["submitted"]
+
+    explanations = [
+        {"properties": ["<http://s/founded>"], "explanation": "Converted to xsd:date."}
+    ]
+    assert call(task, "submit_construct", explanations=explanations) == (
+        "Submitted 1 queries"
+    )
     assert task.done("submit_construct")
     output = output_of(task)
     assert output["submitted"]
     assert output["queries"] == [{"name": "cities", "sparql": CITIES, "triples": 4}]
+    assert output["explanations"] == explanations
 
     # a change needs a new submission
     scratch.output = OUTPUT
@@ -301,9 +695,11 @@ def test_submit_in_last_step(scratch, monkeypatch):
     task.setup("Remodel.")
     call(task, "test_construct", name="cities", sparql=CITIES)
     assert task.limit_functions() == ["submit_construct"]
+    # errors cannot be fixed anymore
     task.last_step = True
-    call(task, "submit_construct")
+    call(task, "submit_construct", explanations=[])
     assert task.done("submit_construct")
+    assert output_of(task)["report"]["findings"][0]["level"] == "error"
 
 
 def test_setup_without_sample(scratch, monkeypatch):

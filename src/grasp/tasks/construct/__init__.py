@@ -7,18 +7,36 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from grasp.configs import GraspConfig
-from grasp.functions import execute_sparql
+from grasp.functions import execute_sparql, query_iris
 from grasp.manager import KgManager, find_manager
 from grasp.model import FunctionDefinition, Message, ToolCallResult
+from grasp.sparql.types import AskResult, SelectResult
 from grasp.sparql.utils import (
     find,
+    find_all,
+    parse_into_binding,
     parse_prefixes,
     parse_string,
+    parse_to_string,
     query_type,
 )
 from grasp.tasks.base import GraspTask
-from grasp.tasks.construct.sample import RDF_TYPE, SampleConfig
+from grasp.tasks.construct.checks import (
+    Explanation,
+    Report,
+    Source,
+    Vocabulary,
+    capped,
+    check_output,
+    format_finding,
+    format_report,
+    namespace,
+    schema_terms,
+    source_profile,
+)
+from grasp.tasks.construct.sample import SampleConfig
 from grasp.tasks.construct.scratch import (
+    GRAPHS,
     SAMPLE_GRAPH,
     Scratch,
     Triple,
@@ -32,11 +50,25 @@ NAME = re.compile(r"[A-Za-z0-9_-]+")
 MAX_EXAMPLES = 3
 # characters of a subject or object in examples
 MAX_TERM = 60
-MAX_LINES = 50
+
+# characters not allowed in IRIs, N-Triples can still have them as escapes
+INVALID_IRI = re.compile(r'[\x00-\x20<>"{}|^`\\]')
 
 # outputs on the sample with more triples are not read, they are too large
 # to store on the scratch server
 MAX_TRIPLES = 2_000_000
+
+# namespaces of rdf, rdfs, owl and xsd, their terms are not looked up in
+# the other knowledge graphs
+CORE = {
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+    "http://www.w3.org/2000/01/rdf-schema#",
+    "http://www.w3.org/2002/07/owl#",
+    "http://www.w3.org/2001/XMLSchema#",
+}
+
+# stands in for a property to test its effect on the output of a query
+ABLATED = f"<{GRAPHS}ablated>"
 
 
 class ConstructConfig(BaseModel):
@@ -69,6 +101,14 @@ class ExecuteOutputArgs(BaseModel):
     sparql: str = Field(description="The SPARQL query to execute")
 
 
+class SubmitConstructArgs(BaseModel):
+    explanations: list[Explanation] = Field(
+        description="Explanations for the properties of the knowledge graph that "
+        "check_output reports as errors, one for each reason, empty if there are "
+        "none"
+    )
+
+
 def execute_output_definition() -> FunctionDefinition:
     return FunctionDefinition(
         "execute_output",
@@ -94,12 +134,22 @@ under the given name together with its output. Testing a query under an \
 existing name replaces the query and its output. A query that fails or \
 produces no triples is not saved.
 
-Returns a summary of the produced triples. The query has to run on the full \
+Returns a summary of the produced triples, the UNION branches that match \
+nothing on the sample, and the properties of the knowledge graph that the \
+query mentions without effect on its output. The query has to run on the full \
 knowledge graph later, so it must not have a LIMIT, and it cannot have FROM \
 or GRAPH clauses.""",
             TestConstructArgs,
         ),
         execute_output_definition(),
+        FunctionDefinition(
+            "check_output",
+            """\
+Check the output of all saved queries against the sample of the knowledge \
+graph. Returns errors that prevent submitting, warnings, the properties of the \
+knowledge graph whose values are not all in the output, and the classes and \
+properties of the output.""",
+        ),
         FunctionDefinition(
             "list_constructs",
             "List the saved queries with the size of their outputs.",
@@ -116,7 +166,16 @@ or GRAPH clauses.""",
         ),
         FunctionDefinition(
             "submit_construct",
-            "Submit all saved queries as the final result.",
+            """\
+Submit all saved queries as the final result. This is only possible if \
+check_output reports no errors. A property of the knowledge graph without \
+any value in the output, or with links that no query uses, is an error, unless \
+you explain it here, for example because its values are converted to another \
+format. One explanation can cover several properties with the same reason, \
+given by their IRIs or by their namespace. A property is only redundant if all \
+of its information is in the output in another way, verify that before you \
+explain it as such.""",
+            SubmitConstructArgs,
         ),
     ]
 
@@ -143,7 +202,7 @@ entities, and which values are entities of their own.
 3. Write the queries and test each one with test_construct. Tests run on a \
 sample of the knowledge graph, which has some instances of every class \
 together with what they link to. Inspect the output of all saved queries with \
-execute_output, and fix what you find.
+execute_output and check_output, and fix what you find.
 4. Submit the saved queries with submit_construct once they are complete. \
 They are then run on the full knowledge graph."""
     if others:
@@ -215,6 +274,14 @@ def rules(shapes: bool, qlever: bool) -> list[str]:
 class Draft:
     sparql: str
     triples: list[Triple]
+    # prefixes and IRIs of the query
+    prefixes: dict[str, str]
+    iris: set[str]
+    # properties of the sample with an effect on the output, with the
+    # number of triples that depend on them
+    effects: dict[str, int]
+    # UNION branches without matches on the sample
+    empty: list[str]
 
 
 def prepare_query(manager: KgManager, sparql: str) -> Draft:
@@ -245,7 +312,78 @@ def prepare_query(manager: KgManager, sparql: str) -> Draft:
     if find(parse, "GraphGraphPattern") is not None:
         raise FunctionCallException("The query must not have GRAPH clauses")
 
-    return Draft(sparql, [])
+    return Draft(
+        sparql,
+        [],
+        parse_prefixes(find(parse, "Prologue")),
+        query_iris(manager, sparql),
+        {},
+        [],
+    )
+
+
+def without_property(manager: KgManager, sparql: str, prop: str) -> str:
+    # the query with the property replaced by one that matches nothing
+    parse, _ = parse_string(sparql, manager.sparql_parser)
+    prefixes = {**manager.prefixes, **parse_prefixes(find(parse, "Prologue"))}
+    for node in find_all(parse, {"IRIREF", "PNAME_LN"}, skip={"Prologue"}):
+        binding = parse_into_binding(
+            node["value"],
+            manager.iri_literal_parser,
+            prefixes,
+        )
+        if binding is not None and binding.identifier() == prop:
+            node["value"] = ABLATED
+    return parse_to_string(parse)
+
+
+def union_branches(manager: KgManager, sparql: str) -> list[str]:
+    # each branch as an ASK query
+    parse, _ = parse_string(sparql, manager.sparql_parser)
+    prologue = find(parse, "Prologue")
+    prefix = "" if prologue is None else parse_to_string(prologue)
+    branches = []
+
+    def collect(node: dict, in_union: bool) -> None:
+        children = node.get("children", [])
+        if node["name"] != "GroupOrUnionGraphPattern":
+            for child in children:
+                collect(child, False)
+            return
+
+        # the rest of a union is the last child
+        is_union = len(children) > 1
+        if is_union or in_union:
+            branches.append(f"{prefix} ASK {parse_to_string(children[0])}")
+        collect(children[0], False)
+        if is_union:
+            collect(children[-1], True)
+
+    collect(parse, False)
+    return branches
+
+
+def defines(manager: KgManager, iris: list[str], timeout: float) -> set[str]:
+    # the IRIs the knowledge graph says something about
+    result = manager.execute_sparql(
+        "SELECT DISTINCT ?s WHERE { VALUES ?s { "
+        + " ".join(f"<{iri}>" for iri in iris)
+        + " } ?s ?p ?o }",
+        request_timeout=(6.0, timeout),
+        read_timeout=timeout,
+    )
+    assert isinstance(result, SelectResult)
+    return {row["s"].value for row in result.rows()}
+
+
+def has_namespace(manager: KgManager, prefix: str, timeout: float) -> bool:
+    result = manager.execute_sparql(
+        f'ASK {{ ?s ?p ?o FILTER(STRSTARTS(STR(?s), "{prefix}")) }}',
+        request_timeout=(6.0, timeout),
+        read_timeout=timeout,
+    )
+    assert isinstance(result, AskResult)
+    return result.boolean
 
 
 def output_manager(
@@ -285,15 +423,6 @@ def execute_output(
     return result.tool_result()
 
 
-def capped(lines: list[str]) -> str:
-    if not lines:
-        return "None"
-    more = len(lines) - MAX_LINES
-    if more > 0:
-        lines = lines[:MAX_LINES] + [f"... and {more:,} more"]
-    return format_list(lines)
-
-
 def format_triples(name: str, triples: list[Triple]) -> str:
     subjects = {subj for subj, _, _ in triples}
     counts = Counter(prop for _, prop, _ in triples)
@@ -327,9 +456,17 @@ class ConstructTask(GraspTask):
             self.construct_config.timeout,
         )
         self.others = [manager for manager in self.managers if manager != self.manager]
+        # classes and properties of the output that the other knowledge
+        # graphs define, and which namespaces they have, as looked up so far
+        self.defined: dict[str, str] = {}
+        self.namespaces: dict[tuple[str, str], bool] = {}
+        self.source: Source | None = None
         self.drafts: dict[str, Draft] = {}
         self.output_manager: KgManager | None = None
+        # of the last accepted submission
         self.submitted = False
+        self.explanations: list[Explanation] = []
+        self.report: Report | None = None
 
     def system_information(self) -> str:
         others = [manager.kg for manager in self.others]
@@ -360,15 +497,116 @@ class ConstructTask(GraspTask):
             "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
             [SAMPLE_GRAPH],
         )
-        counts = Counter(obj.value for _, prop, obj in sample if prop == RDF_TYPE)
+        self.source = source_profile(sample)
         classes = format_list(
-            f"<{cls}>: {count:,}" for cls, count in sorted(counts.items())
+            f"<{cls}>: {count:,}" for cls, count in sorted(self.source.classes.items())
         )
         return f"""\
 {super().setup(input)}
 
 Classes of the knowledge graph with their number of instances in the sample:
 {classes}"""
+
+    def check(self, explanations: list[Explanation]) -> Report:
+        assert self.source is not None
+        # as one graph, queries can produce the same triple
+        triples = list(
+            dict.fromkeys(
+                triple for draft in self.drafts.values() for triple in draft.triples
+            )
+        )
+        effects: dict[str, int] = {}
+        for draft in self.drafts.values():
+            for prop, dependent in draft.effects.items():
+                effects[prop] = max(effects.get(prop, 0), dependent)
+        empty = {
+            name: draft.empty for name, draft in self.drafts.items() if draft.empty
+        }
+        return check_output(
+            self.source,
+            triples,
+            effects,
+            explanations,
+            empty,
+            self.vocabulary(triples),
+        )
+
+    def vocabulary(self, triples: list[Triple]) -> Vocabulary:
+        # which classes and properties of the output, and of those they
+        # are related to, the other knowledge graphs define
+        timeout = self.construct_config.timeout
+        terms = sorted(
+            term
+            for term in schema_terms(triples)
+            if INVALID_IRI.search(term) is None and namespace(term) not in CORE
+        )
+        vocabulary = Vocabulary()
+        new = [term for term in terms if term not in self.defined]
+        for manager in self.others if new else []:
+            try:
+                found = defines(manager, new, timeout)
+            except Exception:
+                vocabulary.failed.append(manager.kg)
+                continue
+            for term in found:
+                self.defined.setdefault(term, manager.kg)
+
+        for term in terms:
+            if term in self.defined:
+                vocabulary.defined[term] = self.defined[term]
+                continue
+
+            prefix = namespace(term)
+            for manager in self.others:
+                key = (manager.kg, prefix)
+                if key not in self.namespaces:
+                    try:
+                        self.namespaces[key] = has_namespace(manager, prefix, timeout)
+                    except Exception:
+                        vocabulary.failed.append(manager.kg)
+                        continue
+                if self.namespaces[key]:
+                    vocabulary.undefined[term] = manager.kg
+                    break
+        return vocabulary
+
+    def analyze(self, draft: Draft) -> list[str]:
+        # finds parts of the query without effect on the sample, which a
+        # query that only mentions a property does not show
+        assert self.source is not None
+        notes = []
+        branches = union_branches(self.manager, draft.sparql)
+        for branch in branches:
+            if not self.scratch.ask(branch, [SAMPLE_GRAPH]):
+                draft.empty.append(clip(branch[branch.index(" ASK ") + 5 :], 200))
+        if draft.empty:
+            notes.append(
+                f"{len(draft.empty):,} of {len(branches):,} UNION branches match "
+                f"nothing on the sample:\n{capped(draft.empty)}"
+            )
+
+        output = set(draft.triples)
+        unused = []
+        for prop in sorted(draft.iris):
+            if prop not in self.source.properties:
+                continue
+            ablated = self.scratch.construct(
+                without_property(self.manager, draft.sparql, prop),
+                [SAMPLE_GRAPH],
+                MAX_TRIPLES,
+            )
+            without = set(ablated)
+            if without != output:
+                draft.effects[prop] = len(output - without)
+            else:
+                unused.append(f"<{prop}>")
+        if unused:
+            notes.append(
+                "The output is the same without these properties of the "
+                "knowledge graph, the patterns they are in match nothing or do "
+                f"not contribute:\n{capped(unused)}"
+            )
+        return notes
 
     def get_draft(self, fn_args: dict) -> tuple[str, Draft]:
         name = NameArgs.model_validate(fn_args).name
@@ -398,17 +636,36 @@ Classes of the knowledge graph with their number of instances in the sample:
         if not draft.triples:
             raise FunctionCallException("The query produces no triples on the sample")
 
+        try:
+            notes = self.analyze(draft)
+        except Exception as e:
+            raise FunctionCallException(
+                f"Failed to analyze the query on the sample:\n{e}"
+            ) from e
+
         self.scratch.load(draft_graph(args.name), draft.triples)
         self.drafts[args.name] = draft
         self.output_manager = None
         self.submitted = False
-        return format_triples(args.name, draft.triples)
+        return "\n\n".join([format_triples(args.name, draft.triples), *notes])
 
-    def submit_construct(self) -> str:
+    def submit_construct(self, fn_args: dict) -> str:
+        self.submitted = False
+        args = SubmitConstructArgs.model_validate(fn_args)
         if not self.drafts:
             raise FunctionCallException("There are no saved queries to submit")
 
+        report = self.check(args.explanations)
+        # nothing can be fixed in the last step
+        if report.errors and not self.last_step:
+            errors = [format_finding(error) for error in report.errors]
+            raise FunctionCallException(
+                f"Not submitted because of errors:\n{format_list(errors)}"
+            )
+
         self.submitted = True
+        self.explanations = args.explanations
+        self.report = report
         return f"Submitted {len(self.drafts):,} queries"
 
     def call_function(
@@ -422,7 +679,7 @@ Classes of the knowledge graph with their number of instances in the sample:
             return self.test_construct(fn_args)
 
         elif fn_name == "submit_construct":
-            return self.submit_construct()
+            return self.submit_construct(fn_args)
 
         elif fn_name == "execute_output":
             if not self.drafts:
@@ -434,6 +691,11 @@ Classes of the knowledge graph with their number of instances in the sample:
                     {name: draft.sparql for name, draft in self.drafts.items()},
                 )
             return execute_output(self.output_manager, self.config, fn_args)
+
+        elif fn_name == "check_output":
+            if not self.drafts:
+                raise FunctionCallException("There are no saved queries yet")
+            return format_report(self.check([]))
 
         elif fn_name == "list_constructs":
             if not self.drafts:
@@ -483,6 +745,10 @@ Classes of the knowledge graph with their number of instances in the sample:
             # the saved queries are kept if a run ends without submitting
             "submitted": self.submitted,
             "queries": queries,
+            "explanations": [
+                explanation.model_dump() for explanation in self.explanations
+            ],
+            "report": None if self.report is None else self.report.model_dump(),
             "formatted": format_queries(queries),
         }
 
