@@ -2,7 +2,7 @@ import math
 import time
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Annotated, Iterable, Literal
+from typing import TYPE_CHECKING, Annotated, Iterable, Literal, Sequence
 
 from grammar_utils.parse import LR1Parser  # type: ignore
 from pydantic import BaseModel, Field
@@ -13,7 +13,8 @@ from grasp.function_args import Iri, Sparql, Term
 from grasp.manager import KgManager, find_manager, split_managers
 from grasp.manager.normalizer import Normalizer
 from grasp.manager.utils import get_common_sparql_prefixes
-from grasp.model import FunctionDefinition, ToolCallResult
+from grasp.model import FunctionDefinition, Message, ToolCallResult
+from grasp.provenance.explain import explain
 from grasp.shapes import PropertyProfile, Shapes, ShapeView
 from grasp.sparql.term import parse_into_binding
 from grasp.sparql.types import (
@@ -73,6 +74,21 @@ class ExecuteArgs(BaseModel):
         default=False,
         description="Whether to show full unclipped literal values "
         "(default should be false, typically only needed to inspect very long string literals)",
+    )
+
+
+class ExplainValue(BaseModel):
+    variable: str = Field(description="A variable of the query, e.g. ?country")
+    value: Term = Field(description="The IRI or literal value of the variable")
+
+
+class ExplainArgs(BaseModel):
+    kg: str = Field(description="The knowledge graph to query")
+    sparql: Sparql = Field(description="The SPARQL query to explain")
+    binding: list[ExplainValue] = Field(
+        default=[],
+        description="Values of some variables of the query, e.g. from a result "
+        "row or an expected answer (empty to explain any result)",
     )
 
 
@@ -210,6 +226,7 @@ def kg_functions(
     list_k: int,
     search_k: int,
     search_max_pages: int,
+    explain: bool,
 ) -> list[FunctionDefinition]:
     assert fn_set in [
         "base",
@@ -267,6 +284,26 @@ list(kg="wikidata", property="wdt:P19")""",
             {"kg": kgs},
         ),
     ]
+
+    if explain:
+        fns.append(
+            FunctionDefinition(
+                "explain",
+                """\
+Explain a SPARQL query for given values of some of its variables: where \
+each knowledge graph item of the query was first shown and used in the \
+previous function calls, and the knowledge graph triples behind the \
+values. Use it to check results that are unexpected or should be \
+double-checked.
+
+For example, to explain why Albert Einstein is among the physicists \
+born in Germany in Wikidata, do the following:
+explain(kg="wikidata", sparql="SELECT ?p WHERE { ?p wdt:P106 wd:Q169470 ; \
+wdt:P19/wdt:P17 wd:Q183 }", binding=[{"variable": "?p", "value": "wd:Q937"}])""",
+                ExplainArgs,
+                {"kg": kgs},
+            ),
+        )
 
     if fn_set == "base":
         return fns
@@ -462,6 +499,7 @@ def call_function(
     known: set[str],
     task: "GraspTask | None" = None,
     example_indices: dict | None = None,
+    messages: Sequence[Message] | None = None,
 ) -> str | ToolCallResult:
     if fn_name == "execute":
         execute_args = ExecuteArgs.model_validate(fn_args)
@@ -478,6 +516,21 @@ def call_function(
             unclipped=execute_args.unclipped,
         )
         return result.tool_result()
+
+    elif fn_name == "explain":
+        explain_args = ExplainArgs.model_validate(fn_args)
+        manager = find_manager(managers, explain_args.kg)
+        explanation, iris = explain(
+            manager,
+            explain_args.sparql,
+            [(value.variable, value.value) for value in explain_args.binding],
+            task.provenance if task is not None else None,
+            messages,
+            config.sparql_request_timeout,
+            config.sparql_read_timeout,
+        )
+        update_known_from_index_iris(known, iris, manager)
+        return explanation
 
     elif fn_name == "list":
         list_args = ListArgs.model_validate(fn_args)
