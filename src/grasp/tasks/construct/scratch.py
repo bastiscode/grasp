@@ -121,6 +121,15 @@ class Scratch:
         )
         return graph_triples(result)
 
+    def ask(self, sparql: str, graphs: list[str]) -> bool:
+        result = self.manager("scratch", graphs).execute_sparql(
+            sparql,
+            request_timeout=(6.0, self.timeout),
+            read_timeout=self.timeout,
+        )
+        assert isinstance(result, AskResult)
+        return result.boolean
+
     def load(self, graph: str, triples: list[Triple], replace: bool = True) -> None:
         # with the graph store protocol, blank nodes in the template of an
         # INSERT are shared between all solutions in QLever

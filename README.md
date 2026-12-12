@@ -798,7 +798,8 @@ build it again, e.g. for another knowledge graph.
 Further knowledge graphs under `knowledge_graphs` in the config provide existing
 vocabulary for the new model, e.g. ontologies like schema.org that are served
 by a SPARQL endpoint and set up with class and property indices. The agent
-searches them for fitting classes and properties before it defines its own.
+searches them for fitting classes and properties before it defines its own, and
+the checks report which classes and properties of the output they define.
 
 ## Run GRASP webapp
 
