@@ -11,6 +11,7 @@ from grasp.provenance.witness import (
     select_witnesses,
     witness_query,
 )
+from grasp.provenance.why_not import why_not
 from grasp.sparql.types import Binding, Row, SelectResult
 from grasp.sparql.utils import parse_into_binding
 from grasp.utils import FunctionCallException, format_list
@@ -139,6 +140,43 @@ def witness_rows(
     return list(result.rows())
 
 
+def format_why_not(
+    manager: KgManager,
+    plan: WitnessPlan,
+    binding: Row,
+    request_timeout: float | tuple[float, float] | None,
+    read_timeout: float | None,
+) -> str:
+    if binding:
+        header = f"Why not {format_binding(manager, binding)}"
+    else:
+        header = "Why the query has no result"
+    try:
+        lines = why_not(
+            manager,
+            plan,
+            binding,
+            lambda value: format_value(manager, value),
+            request_timeout,
+            read_timeout,
+        )
+    except Exception as e:
+        return (
+            f"{header}:\nNo solution of the WHERE clause has these values, "
+            f"failed to find out why: {e}"
+        )
+    return (
+        f"{header}, no solution of the WHERE clause has these values:\n"
+        f"{format_list(lines)}"
+    )
+
+
+def format_binding(manager: KgManager, binding: Row) -> str:
+    return ", ".join(
+        f"?{var} = {format_value(manager, value)}" for var, value in binding.items()
+    )
+
+
 def format_why(
     manager: KgManager,
     plan: WitnessPlan,
@@ -147,15 +185,9 @@ def format_why(
     numbers: list[int],
 ) -> str:
     if binding:
-        values = ", ".join(
-            f"?{var} = {format_value(manager, value)}" for var, value in binding.items()
-        )
-        header = f"Why {values}"
+        header = f"Why {format_binding(manager, binding)}"
     else:
         header = "Why the query has a result"
-
-    if not rows:
-        return f"{header}:\nNo solution of the WHERE clause has these values"
 
     total = f"at least {len(rows)}" if len(rows) >= WITNESS_POOL else str(len(rows))
     solutions = "solution" if len(rows) == 1 else "solutions"
@@ -195,7 +227,12 @@ def explain(
 
     rows = witness_rows(manager, plan, row, request_timeout, read_timeout)
     numbers = select_witnesses(len(rows), MAX_WITNESSES)
-    parts.append(format_why(manager, plan, row, rows, numbers))
+    if rows:
+        parts.append(format_why(manager, plan, row, rows, numbers))
+    else:
+        parts.append(
+            format_why_not(manager, plan, row, request_timeout, read_timeout),
+        )
     iris = [
         value.value
         for i in numbers
