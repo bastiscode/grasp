@@ -773,7 +773,7 @@ Exploring is easier for it if the knowledge graph is set up with indices and
 shapes, see `grasp setup` above.
 The sample and the output of each query live in named graphs on a second,
 initially empty QLever server with an access token, the scratch server. It is
-needed because the agent queries the output while it works on it.
+needed because the agent and the feedback query the output while they work on it.
 
 ```bash
 # Start the scratch server, e.g. from an index over a file with a single
@@ -800,6 +800,11 @@ vocabulary for the new model, e.g. ontologies like schema.org that are served
 by a SPARQL endpoint and set up with class and property indices. The agent
 searches them for fitting classes and properties before it defines its own, and
 the checks report which classes and properties of the output they define.
+
+With `feedback: true` and more than one step in `feedback_max_steps`, a
+second agent reviews each submission. It gets the queries, the results of
+automatic checks of their output on the sample, and the competency questions
+from the config, and can query both the knowledge graph and the output.
 
 ## Run GRASP webapp
 

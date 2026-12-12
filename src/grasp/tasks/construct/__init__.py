@@ -77,6 +77,8 @@ class ConstructConfig(BaseModel):
     kg: str
     scratch_endpoint: str
     sample: SampleConfig = SampleConfig()
+    # questions the output should be able to answer, checked with the feedback
+    competency_questions: list[str] = []
     # for a query on the sample and on the full knowledge graph, in seconds
     timeout: float = 60.0
     full_timeout: float = 600.0
@@ -248,6 +250,8 @@ def rules(shapes: bool, qlever: bool) -> list[str]:
         "can produce such triples.",
         "Do not rely on specific instances being part of the sample, queries "
         "have to work on the full knowledge graph.",
+        "After feedback, change a query by testing its new version under the "
+        "same name, remove queries that are no longer needed, and submit again.",
         "Bind each variable only once in a query, and combine alternative "
         "values with COALESCE instead of binding the same variable again.",
         "A string that holds a list of several values can stay one literal "
@@ -446,6 +450,7 @@ Saved query {name}. On the sample it produces {len(triples):,} triples for \
 
 class ConstructTask(GraspTask):
     name = "construct"
+    feedback_task = "construct-feedback"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

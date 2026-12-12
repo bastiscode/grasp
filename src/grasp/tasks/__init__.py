@@ -7,6 +7,7 @@ from grasp.tasks.auto_setup import AutoSetupTask
 from grasp.tasks.base import GraspTask
 from grasp.tasks.cea import CeaFeedbackTask, CeaTask
 from grasp.tasks.construct import ConstructTask
+from grasp.tasks.construct.feedback import ConstructFeedbackTask
 from grasp.tasks.exploration import (
     FunctionalExplorationTask,
     StructuralExplorationTask,
@@ -53,6 +54,7 @@ _REGISTRY: dict[str, type[GraspTask]] = {
         CeaFeedbackTask,
         EntityLinkingFeedbackTask,
         ConstructTask,
+        ConstructFeedbackTask,
     ]
 }
 
