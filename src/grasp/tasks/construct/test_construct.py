@@ -1,8 +1,13 @@
+import uuid
+
 import pytest
 
 import grasp.tasks.construct as construct
+import grasp.tasks.construct.feedback as construct_feedback
 from grasp.configs import GraspConfig, KgConfig, KgInfo
+from grasp.core import generate
 from grasp.manager import KgManager
+from grasp.model import Model, Response, ToolCall
 from grasp.sparql.execute import SparqlExecuteException, stream_result
 from grasp.sparql.types import AskResult, Binding, ResultFormat, SelectResult
 from grasp.tasks import get_task
@@ -23,6 +28,7 @@ from grasp.tasks.construct.checks import (
     source_profile,
     value_keys,
 )
+from grasp.tasks.construct.feedback import ConstructFeedbackTask
 from grasp.tasks.construct.sample import RDF_TYPE
 from grasp.tasks.construct.scratch import (
     SAMPLE_GRAPH,
@@ -140,6 +146,7 @@ def scratch(monkeypatch):
     FakeScratch.output = OUTPUT
     FakeScratch.matches = True
     monkeypatch.setattr(construct, "Scratch", FakeScratch)
+    monkeypatch.setattr(construct_feedback, "Scratch", FakeScratch)
     return FakeScratch
 
 
@@ -157,6 +164,7 @@ def config(**kwargs) -> GraspConfig:
         "construct": {
             "kg": "source",
             "scratch_endpoint": "http://localhost:2",
+            "competency_questions": ["Which cities are in Germany?"],
         }
     }
     return GraspConfig(knowledge_graphs=[kg], task_kwargs=task_kwargs, **kwargs)
@@ -522,6 +530,12 @@ def test_vocabulary(scratch, monkeypatch):
         "http://v/population"
     ) in report
 
+    cfg = config()
+    feedback = get_task("construct-feedback", [manager(), ontology()], cfg)
+    assert "- Existing vocabulary: The other knowledge graphs (ontology)" in (
+        feedback.system_information()
+    )
+
 
 @pytest.mark.parametrize(
     "sparql, error",
@@ -708,3 +722,93 @@ def test_setup_without_sample(scratch, monkeypatch):
     task = get_task("construct", [manager()], config())
     with pytest.raises(ValueError, match="No sample"):
         task.setup("Remodel.")
+
+
+@pytest.mark.parametrize("max_steps", [1, 20])
+def test_feedback_task(scratch, monkeypatch, max_steps: int):
+    monkeypatch.setenv("GRASP_SCRATCH_ACCESS_TOKEN", "token")
+    cfg = config()
+    task = get_task("construct", [manager()], cfg)
+    task.setup("Remodel.")
+    call(task, "test_construct", name="cities", sparql=CITIES)
+    explanations = [{"properties": ["http://s/founded"], "explanation": "Converted."}]
+    call(task, "submit_construct", explanations=explanations)
+    assert task.feedback_task == ConstructFeedbackTask.name
+
+    cfg.max_steps = max_steps
+    feedback = get_task("construct-feedback", [manager()], cfg)
+    assert isinstance(feedback, ConstructFeedbackTask)
+    inputs = ["Remodel.", "Feedback (status=refine):\nNo labels."]
+    instructions = feedback.setup({"inputs": inputs, "output": task.output([])})
+    assert "Query cities (4 triples on the sample)" in instructions
+    assert "explanation: Converted." in instructions
+    assert "1. Which cities are in Germany?" in instructions
+    assert instructions.endswith(
+        "## Previous feedback\n\nFeedback (status=refine):\nNo labels."
+    )
+
+    # the output can only be queried with more than one step
+    names = [fn.name for fn in feedback.function_definitions()]
+    agentic = max_steps > 1
+    assert names == ["give_feedback"] + ["execute_output"] * agentic
+    assert ("execute_output" in feedback.system_information()) == agentic
+    assert feedback.output_manager is not None
+    assert feedback.output_manager.params == {
+        "default-graph-uri": [draft_graph("cities")]
+    }
+    assert feedback.output_manager.prefixes["o"] == "http://o/"
+    args = {"status": "done", "feedback": "Fine."}
+    assert feedback.call_function("give_feedback", args, set(), None) == "Stopping"
+
+
+class ScriptedModel(Model):
+    # answers each call with the next tool call of the script
+    def __init__(self, config, script: list[tuple[str, dict]]):
+        super().__init__(config)
+        self.script = list(script)
+        self.offered: list[list[str]] = []
+
+    def call(self, messages, fns, config=None) -> Response:
+        self.offered.append([fn["name"] for fn in fns])
+        name, args = self.script.pop(0)
+        return Response(
+            id=uuid.uuid4().hex,
+            tool_calls=[ToolCall(id=uuid.uuid4().hex, name=name, args=args)],
+        )
+
+
+def test_generate_with_feedback(scratch, monkeypatch):
+    monkeypatch.setenv("GRASP_SCRATCH_ACCESS_TOKEN", "token")
+    cfg = config(feedback=True, feedback_max_steps=5)
+    explanations = [{"properties": ["http://s/founded"], "explanation": "Converted."}]
+    model = ScriptedModel(
+        cfg,
+        [
+            ("test_construct", {"name": "cities", "sparql": CITIES}),
+            ("submit_construct", {"explanations": explanations}),
+            ("give_feedback", {"status": "refine", "feedback": "1. No labels."}),
+            ("test_construct", {"name": "cities", "sparql": CITIES + " "}),
+            ("submit_construct", {"explanations": explanations}),
+            ("give_feedback", {"status": "done", "feedback": "Fine."}),
+        ],
+    )
+    *_, result = generate(
+        "construct",
+        "Remodel.",
+        cfg,
+        [manager()],
+        custom_model=model,
+        yield_output=True,
+    )
+    assert not model.script
+    assert result["error"] is None
+    assert result["output"]["submitted"]
+    # the feedback run can query the knowledge graph and the output
+    assert {"execute", "execute_output", "give_feedback"} <= set(model.offered[2])
+    assert "test_construct" not in model.offered[2]
+
+    first, second = [m for m in result["messages"] if "trace" in m]
+    assert first["content"] == "Feedback (status=refine):\n1. No labels."
+    assert "## Previous feedback" not in first["trace"][1]["content"]
+    # the second round gets the feedback of the first
+    assert first["content"] in second["trace"][1]["content"]
