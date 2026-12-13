@@ -419,13 +419,19 @@ def witness_query(
     compare_literals: bool = False,
 ) -> str:
     # the original WHERE clause is nested as its own group, so the VALUES
-    # clause joins with its result instead of interfering with BINDs inside it
+    # clause joins with its result instead of interfering with BINDs inside
+    # it; the given variables must be bound there, since a variable left
+    # unbound, e.g. by an OPTIONAL, joins with any value
     parts = [plan.prologue, "SELECT DISTINCT *"]
     if plan.dataset:
         parts.append(plan.dataset)
 
+    where = plan.where
+    if binding:
+        bound = " && ".join(f"BOUND(?{var})" for var in binding)
+        where = f"{{ {where} FILTER({bound}) }}"
     values = binding_values(binding, compare_literals)
-    parts.append(f"WHERE {{ {plan.where} {values} }}")
+    parts.append(f"WHERE {{ {where} {values} }}")
     parts.append(f"LIMIT {limit}")
     return " ".join(part for part in parts if part)
 

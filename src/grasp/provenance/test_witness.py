@@ -250,6 +250,15 @@ def test_bind_projected_variable():
     assert where.index("BIND") < where.index("VALUES")
 
 
+def test_optional_variable_must_be_bound():
+    # an unbound ?label would join with any value of the VALUES clause
+    body = "SELECT ?x ?label WHERE { ?x a :City OPTIONAL { ?x :name ?label } }"
+    q = query(body, {"label": lit("a")})
+    where = q[q.index("WHERE") :]
+    assert "FILTER(BOUND(?label))" in where
+    assert where.index("BOUND") < where.index("VALUES")
+
+
 def test_literal_escaping_and_bnodes():
     body = "SELECT ?x ?y WHERE { ?x :name ?y }"
     q = query(
@@ -334,4 +343,5 @@ def test_partial_binding_leaves_other_variables_free():
     binding = {"s": Binding(typ="uri", value="http://ex.org/S")}
     q = query(body, binding)
     assert "VALUES (?s) { (<http://ex.org/S>) }" in q
-    assert "BOUND" not in q
+    assert "BOUND(?s)" in q
+    assert "BOUND(?a)" not in q
