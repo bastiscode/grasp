@@ -208,5 +208,6 @@ def why_not(
     return [
         "The triple patterns and FILTERs outside OPTIONAL, UNION and subqueries "
         "match these values together, so other parts of the query exclude them, "
-        "e.g. UNION branches, subqueries, MINUS, FILTER NOT EXISTS, BIND or VALUES"
+        "e.g. OPTIONAL parts that do not bind them, UNION branches, subqueries, "
+        "MINUS, FILTER NOT EXISTS, BIND or VALUES"
     ]
