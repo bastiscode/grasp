@@ -54,6 +54,13 @@ class FilterPattern:
 
 
 @dataclass
+class ValuesPattern:
+    # a VALUES block inside the WHERE clause
+    text: str
+    variables: list[str]
+
+
+@dataclass
 class WitnessPlan:
     query_type: str
     prologue: str
@@ -68,6 +75,8 @@ class WitnessPlan:
     prefixes: dict[str, str]
     # parts of the query that are never instantiated
     notes: list[str] = field(default_factory=list)
+    # VALUES blocks outside OPTIONAL, UNION and subqueries
+    values: list[ValuesPattern] = field(default_factory=list)
 
 
 @dataclass
@@ -124,6 +133,7 @@ class Planner:
         self.triples: list[TriplePattern] = []
         self.filters: list[FilterPattern] = []
         self.notes: list[str] = []
+        self.values: list[ValuesPattern] = []
         self.num_markers = 0
         # filters inside subqueries constrain bindings that witnesses of the
         # outer query do not see, so they are not reported as conditions
@@ -137,7 +147,13 @@ class Planner:
     def walk(self, node: dict, markers: tuple[str, ...]) -> None:
         name = node["name"]
 
-        if name in EXCLUDED:
+        if name == "InlineData" and not markers and self.subquery_depth == 0:
+            self.values.append(
+                ValuesPattern(parse_to_string(node), variables_of(node)),
+            )
+            return
+
+        elif name in EXCLUDED:
             if name == "ServiceGraphPattern":
                 self.notes.append(
                     f"SERVICE pattern not instantiated: {parse_to_string(node)}"
@@ -363,6 +379,7 @@ def plan_witness(sparql: str, parser: LR1Parser) -> WitnessPlan:
         filters=planner.filters,
         prefixes=parse_prefixes(prologue),
         notes=planner.notes,
+        values=planner.values,
     )
 
 

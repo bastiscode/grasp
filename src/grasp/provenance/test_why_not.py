@@ -6,9 +6,18 @@ from grasp.sparql.utils import parse_string
 def run(body: str, binding: dict, matches, values: dict | None = None):
     # the stub endpoint has a solution for every check of patterns and filter
     # texts that matches accepts, values gives the solutions of value lookups
-    # by variable
-    def rows(self, patterns, variables, filters=None, projection="*", limit=1):
-        if not matches(patterns, [f.text for f in filters or []]):
+    # by variable; checks with VALUES see their texts before the patterns
+    def rows(
+        self,
+        patterns,
+        variables,
+        filters=None,
+        projection="*",
+        limit=1,
+        with_values=False,
+    ):
+        texts = [v.text for v in self.plan.values] if with_values else []
+        if not matches(texts + patterns, [f.text for f in filters or []]):
             return []
         var = projection.removeprefix("DISTINCT ?")
         if projection == "*":
@@ -84,3 +93,33 @@ def test_other_parts_exclude():
     body = "SELECT ?x WHERE { ?x :a :C MINUS { ?x :b :D } }"
     [line] = run(body, {"x": uri("X")}, lambda *_: True)
     assert "other parts of the query exclude them" in line
+
+
+def test_filters_fail_only_together():
+    body = "SELECT ?x WHERE { ?x :a ?y FILTER(?y > 1) FILTER(?y < 0) }"
+    lines = run(
+        body,
+        {},
+        lambda patterns, filters: len(filters) < 2,
+        {"y": [uri("Y")]},
+    )
+    assert lines == [
+        "Each FILTER passes some solutions of the triple patterns, but "
+        "FILTER ( ?y < 0 ) removes all that pass the FILTERs before it, in which:\n"
+        "  - ?y is e.g. http://ex.org/Y"
+    ]
+
+
+def test_values_block_excludes_all():
+    body = "SELECT ?x WHERE { VALUES ?x { :X } ?x :a ?y }"
+    assert [v.text for v in plan(body).values] == ["VALUES ?x { :X }"]
+    lines = run(
+        body,
+        {},
+        lambda patterns, filters: not patterns[0].startswith("VALUES"),
+        {"x": [uri("X")]},
+    )
+    assert lines == [
+        "Each triple pattern matches on its own, but ?x :a ?y matches none of "
+        "the solutions of the VALUES and patterns before it"
+    ]

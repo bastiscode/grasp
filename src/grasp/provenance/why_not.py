@@ -39,11 +39,17 @@ def check_query(
     filters: list[FilterPattern],
     projection: str,
     limit: int,
+    values: list[str] | None = None,
 ) -> str:
-    # the patterns and filters with the values of their variables; literals
-    # are compared by value, e.g. 5 matches 5.0
+    # the patterns and filters with the values of their variables, after the
+    # given VALUES blocks; literals are compared by value, e.g. 5 matches 5.0
     body = " . ".join(patterns)
-    parts = [body, *(flt.text for flt in filters), binding_values(binding, True)]
+    parts = [
+        *(values or []),
+        body,
+        *(flt.text for flt in filters),
+        binding_values(binding, True),
+    ]
     where = " ".join(part for part in parts if part)
     query = [plan.prologue, f"SELECT {projection}"]
     if plan.dataset:
@@ -74,7 +80,10 @@ class Checker:
         filters: list[FilterPattern] | None = None,
         projection: str = "*",
         limit: int = 1,
+        with_values: bool = False,
     ) -> list[Row]:
+        values = self.plan.values if with_values else []
+        variables = variables.union(*(v.variables for v in values))
         binding = {var: v for var, v in self.binding.items() if var in variables}
         query = check_query(
             self.plan,
@@ -83,6 +92,7 @@ class Checker:
             filters or [],
             projection,
             limit,
+            [v.text for v in values],
         )
         result = self.manager.execute_sparql(
             query,
@@ -96,17 +106,48 @@ class Checker:
         self,
         patterns: list[TriplePattern],
         filters: list[FilterPattern] | None = None,
+        with_values: bool = False,
     ) -> bool:
         variables = set().union(*(pattern_variables(p) for p in patterns))
         texts = [pattern_text(p) for p in patterns]
-        return bool(self.rows(texts, variables, filters))
+        return bool(
+            self.rows(texts, variables, filters, with_values=with_values),
+        )
 
-    def values(self, patterns: list[TriplePattern], var: str) -> list[Binding]:
-        # some values of a variable in the solutions of the patterns
+    def values(
+        self,
+        patterns: list[TriplePattern],
+        var: str,
+        filters: list[FilterPattern] | None = None,
+    ) -> list[Binding]:
+        # some values of a variable in the solutions of the patterns, the
+        # VALUES blocks and the filters
         variables = set().union(*(pattern_variables(p) for p in patterns))
         texts = [pattern_text(p) for p in patterns]
-        rows = self.rows(texts, variables, None, f"DISTINCT ?{var}", MAX_VALUES)
+        rows = self.rows(
+            texts,
+            variables,
+            filters,
+            f"DISTINCT ?{var}",
+            MAX_VALUES,
+            with_values=True,
+        )
         return [row[var] for row in rows if var in row]
+
+    def examples(
+        self,
+        patterns: list[TriplePattern],
+        variables: list[str],
+        filters: list[FilterPattern] | None,
+        fmt: Format,
+    ) -> list[str]:
+        lines = []
+        for var in variables:
+            values = self.values(patterns, var, filters)
+            if values:
+                shown = ", ".join(fmt(value) for value in values)
+                lines.append(f"?{var} is e.g. {shown}")
+        return lines
 
     def known(self, term: str) -> bool:
         # a constant of the query or a bound variable
@@ -167,22 +208,21 @@ def why_not(
             lines.append(line)
         return lines
 
-    for k in range(1, len(required)):
-        if checker.matches(required[: k + 1]):
+    # the VALUES blocks come first, so the first pattern can fail with them
+    values = checker.plan.values
+    before_vars = set().union(*(v.variables for v in values))
+    for k in range(0 if values else 1, len(required)):
+        if checker.matches(required[: k + 1], with_values=True):
             continue
         pattern = required[k]
-        before = set().union(*(pattern_variables(p) for p in required[:k]))
+        before = before_vars.union(*(pattern_variables(p) for p in required[:k]))
         shared = sorted((pattern_variables(pattern) & before) - set(binding))
+        parts = "VALUES and patterns" if values else "patterns"
         line = (
             f"Each triple pattern matches on its own, but {pattern_text(pattern)} "
-            "matches none of the solutions of the patterns before it"
+            f"matches none of the solutions of the {parts} before it"
         )
-        examples = []
-        for var in shared:
-            values = checker.values(required[:k], var)
-            if values:
-                shown = ", ".join(fmt(value) for value in values)
-                examples.append(f"?{var} is e.g. {shown}")
+        examples = checker.examples(required[:k], shared, None, fmt)
         if examples:
             line += f", in which:\n{format_list(examples, indent=2)}"
         return [line]
@@ -190,24 +230,36 @@ def why_not(
     filters = [flt for flt in plan.filters if not flt.markers]
     lines = []
     for flt in filters:
-        if checker.matches(required, [flt]):
+        if checker.matches(required, [flt], with_values=True):
             continue
         line = f"The triple patterns match, but {flt.text} removes all their solutions"
-        examples = []
-        for var in flt.variables:
-            values = checker.values(required, var) if var not in binding else []
-            if values:
-                shown = ", ".join(fmt(value) for value in values)
-                examples.append(f"?{var} is e.g. {shown}")
+        variables = [var for var in flt.variables if var not in binding]
+        examples = checker.examples(required, variables, None, fmt)
         if examples:
             line += f", in which:\n{format_list(examples, indent=2)}"
         lines.append(line)
     if lines:
         return lines
 
+    # each FILTER passes some solutions, but not all of them together
+    for k in range(1, len(filters)):
+        if checker.matches(required, filters[: k + 1], with_values=True):
+            continue
+        flt = filters[k]
+        line = (
+            f"Each FILTER passes some solutions of the triple patterns, but "
+            f"{flt.text} removes all that pass the FILTERs before it"
+        )
+        variables = [var for var in flt.variables if var not in binding]
+        examples = checker.examples(required, variables, filters[:k], fmt)
+        if examples:
+            line += f", in which:\n{format_list(examples, indent=2)}"
+        return [line]
+
+    together = "match these values together" if binding else "have solutions"
     return [
         "The triple patterns and FILTERs outside OPTIONAL, UNION and subqueries "
-        "match these values together, so other parts of the query exclude them, "
+        f"{together}, so other parts of the query exclude them, "
         "e.g. OPTIONAL parts that do not bind them, UNION branches, subqueries, "
         "MINUS, FILTER NOT EXISTS, BIND or VALUES"
     ]

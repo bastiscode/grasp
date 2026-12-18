@@ -165,10 +165,9 @@ def format_why_not(
             f"{header}:\nNo solution of the WHERE clause has these values, "
             f"failed to find out why: {e}"
         )
-    return (
-        f"{header}, no solution of the WHERE clause has these values:\n"
-        f"{format_list(lines)}"
-    )
+    if binding:
+        header += ", no solution of the WHERE clause has these values"
+    return f"{header}:\n{format_list(lines)}"
 
 
 def format_binding(manager: KgManager, binding: Row) -> str:
