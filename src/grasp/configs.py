@@ -172,6 +172,8 @@ class GraspConfig(ModelConfig):
     know_before_use: bool = False
     # offer the explain function
     explain: bool = False
+    # append why a select query has no result to an empty execute result
+    explain_empty: bool = False
 
     # interaction parameters
     max_steps: int = 100

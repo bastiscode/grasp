@@ -14,7 +14,8 @@ from grasp.manager import KgManager, find_manager, split_managers
 from grasp.manager.normalizer import Normalizer
 from grasp.manager.utils import get_common_sparql_prefixes
 from grasp.model import FunctionDefinition, Message, ToolCallResult
-from grasp.provenance.explain import explain
+from grasp.provenance.explain import explain, format_why_not
+from grasp.provenance.witness import plan_witness
 from grasp.shapes import PropertyProfile, Shapes, ShapeView
 from grasp.sparql.term import parse_into_binding
 from grasp.sparql.types import (
@@ -516,6 +517,20 @@ def call_function(
             config.sparql_read_timeout,
             unclipped=execute_args.unclipped,
         )
+        if (
+            config.explain_empty
+            and isinstance(result.result, SelectResult)
+            and len(result.result) == 0
+        ):
+            manager = find_manager(managers, execute_args.kg)
+            why_not = explain_empty(
+                manager,
+                result.sparql,
+                config.sparql_request_timeout,
+                config.sparql_read_timeout,
+            )
+            if why_not:
+                return ToolCallResult(formatted=f"{result.formatted}\n\n{why_not}")
         return result.tool_result()
 
     elif fn_name == "explain":
@@ -1217,6 +1232,20 @@ def sparql_result_view(
         columns=columns,
         rows=rows,
     )
+
+
+def explain_empty(
+    manager: KgManager,
+    sparql: str,
+    request_timeout: float | tuple[float, float] | None,
+    read_timeout: float | None,
+) -> str | None:
+    # why the query has no result, None if it cannot be planned
+    try:
+        plan = plan_witness(sparql, manager.sparql_parser)
+    except Exception:
+        return None
+    return format_why_not(manager, plan, {}, request_timeout, read_timeout)
 
 
 def execute_sparql(
