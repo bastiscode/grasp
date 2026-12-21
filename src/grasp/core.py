@@ -268,6 +268,7 @@ def generate(
             config.list_k,
             config.search_k,
             config.search_max_pages,
+            config.explain,
         )
     fns.extend(task.function_definitions())
     task.provenance.add_functions(fns)
@@ -487,6 +488,7 @@ def generate(
                     task.provenance.known,
                     task,
                     example_indices,
+                    messages,
                 )
             except Exception as e:
                 tool_call.error = str(e)

@@ -170,6 +170,8 @@ class GraspConfig(ModelConfig):
     # force that all IRIs used in a SPARQL query
     # were previously seen
     know_before_use: bool = False
+    # offer the explain function
+    explain: bool = False
 
     # interaction parameters
     max_steps: int = 100
