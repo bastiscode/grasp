@@ -1,4 +1,11 @@
-from grasp.build.data import prepare_items
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from grasp.build.data import get_data, prepare_items
+from grasp.utils import link
 
 
 def uri(value: str) -> dict:
@@ -58,3 +65,40 @@ def test_ids_of_wrong_type_are_skipped():
 
     items = list(prepare_items(iter(bindings), {}, None, id_type="literal"))  # type: ignore
     assert [item["identifier"] for item in items] == ['"x"']
+
+
+def test_index_sparql_matches_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GRASP_INDEX_DIR", str(tmp_path))
+    index_dir = tmp_path / "ex" / "entities"
+    index_dir.mkdir(parents=True)
+    index_sparql = index_dir / "index.sparql"
+    setup_sparql = index_dir / "index.2027-01-01_00-00-00.sparql"
+    setup_sparql.write_text("setup query")
+    link(str(setup_sparql), str(index_sparql))
+
+    results = tmp_path / "results.json"
+    binding = {"id": uri("http://example.org/a"), "value": literal("a")}
+    results.write_text(json.dumps({"results": {"bindings": [binding]}}))
+
+    def run(sparql: str | None = None, overwrite: bool = False) -> None:
+        get_data(
+            "ex",
+            "entities",
+            index_sparql=sparql,
+            data_file=str(results),
+            overwrite=overwrite,
+        )
+
+    # the query of the setup is used, its link stays
+    run()
+    assert os.path.islink(index_sparql)
+
+    # data exists already, so the new query is not used
+    run("new query")
+    assert index_sparql.read_text() == "setup query"
+
+    # new data, but the file of the setup stays unchanged
+    run("new query", overwrite=True)
+    assert index_sparql.read_text() == "new query"
+    assert not os.path.islink(index_sparql)
+    assert setup_sparql.read_text() == "setup query"

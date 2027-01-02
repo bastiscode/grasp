@@ -606,7 +606,8 @@ def parse_args() -> argparse.Namespace:
         "--replace",
         type=str,
         nargs="*",
-        help="Variables with format {key} in SPARQL queries to replace with values in format key:value",
+        help="Variables with format {key} in the query given with --index-sparql "
+        "to replace with values in format key:value",
     )
     data_parser.add_argument(
         "--add-id-as-label",
@@ -943,6 +944,8 @@ def get_grasp_data(args: argparse.Namespace) -> None:
         args.index_sparql = load_text(args.index_sparql).strip()
         for key, value in replace.items():
             args.index_sparql = args.index_sparql.replace(f"{{{key}}}", value)
+    elif replace:
+        raise ValueError("--replace can only be used together with --index-sparql")
 
     get_data(
         args.knowledge_graph,

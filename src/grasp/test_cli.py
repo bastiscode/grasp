@@ -1,6 +1,7 @@
 import io
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -103,3 +104,21 @@ def test_file_take(
     cli.main()
     outputs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [output["input"] for output in outputs] == expected
+
+
+def test_data_replace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    sparqls = []
+    monkeypatch.setattr(cli, "get_data", lambda *args: sparqls.append(args[3]))
+    sparql_file = tmp_path / "entity.sparql"
+    sparql_file.write_text("lang {lang}")
+
+    args = ["data", "ex", "entities", "--replace", "lang:en"]
+    set_args(monkeypatch, *args, "--index-sparql", str(sparql_file))
+    cli.main()
+    assert sparqls == ["lang en"]
+
+    # without a query there is nothing to replace
+    set_args(monkeypatch, *args)
+    with pytest.raises(ValueError):
+        cli.main()
+    assert len(sparqls) == 1

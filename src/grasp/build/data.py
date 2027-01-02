@@ -75,6 +75,13 @@ def download_data(
         data_file,
     )
 
+    if load_index_sparql(out_dir) != sparql:
+        sparql_file = os.path.join(out_dir, "index.sparql")
+        # may be a link to a file of the setup, which must not change
+        if os.path.islink(sparql_file):
+            os.remove(sparql_file)
+        dump_text(sparql, sparql_file)
+
 
 def build_data_and_mapping(
     index_dir: str,
@@ -171,7 +178,6 @@ def get_data(
         overwrite,
         id_type,
     )
-    dump_text(index_sparql, os.path.join(index_dir, "index.sparql"))
     build_data_and_mapping(index_dir, logger, overwrite)
 
 
